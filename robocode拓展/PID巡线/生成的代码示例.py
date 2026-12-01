@@ -149,6 +149,21 @@ PID_SLOW_MIN = 0.4       # 误差到满量程时基础速度保留的比例（0.
 PID_SLOW_FLOOR = 15      # 降速后的最低基础速度（0 = 不设下限）
                         #   防止「本来速度就低 + 降速」后低于电机死区，车直接停住
 
+# ------- 弯道前馈：用「误差变化率」提前降速（方案 4） -------
+#  上面那套 slow_speed 只看「当前误差有多大」，属于事后补救：
+#  直角弯要等误差已经涨到 60 才开始减速，那会儿车已经带着速度冲进弯里了。
+#
+#  这里加一层前馈：误差还在**变大**（err 与 derr 同号）时，
+#  用「预测的下一拍误差」代替当前误差去判降速 —— 弯道入口提前减速；
+#  误差已经稳定或在收敛时不放大，出弯提前恢复速度。
+#
+#      等效误差 = |err| + |derr| × PID_SLOW_LEAD     （上限 100）
+#
+#    PID_SLOW_LEAD = 0    关闭前馈（退回只看当前误差的老行为）
+#                  = 1.0  推荐：误差 40 且每拍涨 20 -> 等效 60，刚好开始降速
+#                  = 2.0  更激进，弯道入口减速更早，但直道偶发噪声也会触发
+PID_SLOW_LEAD = 1.0
+
 # 「走距离 / 巡线」的停滞保护：编码值连续这么久没有增长，就认为车已经走不动了
 #   单位是秒。填 0 表示关闭这个保护（回到原来「一直等下去」的行为）。
 #   注意它看的是「有没有进展」，不是「总共花了多久」——
@@ -252,6 +267,8 @@ PID_JUNC_QUIET = 0
 # ------- 对齐 / 扫线找线（官方 alighfun / shao 的简化版）-------
 PID_ALIGN_SP   = 25      # 「对齐」默认转速（原地慢转，太快容易转过头）
 PID_ALIGN_MAX  = 1200    # 「对齐」最大转角（编码值），转满还没对上就放弃并双短声
+PID_ALIGN_FLIP = 0       # 「两侧对齐」转向方向：0 = 标准（左压线就左转）
+                         #   万一实测发现越对越偏，改成 1 整体反向（传感器装反时用）
 PID_FIND_SP    = 30      # 「扫线找线」默认转速
 PID_FIND_MAX   = 2500    # 「扫线找线」最大转角（编码值）
 PID_SHOOT_FIND = 600     # 「巡线前冲」中途脱线时，允许原地扫线找回的最大转角
@@ -267,12 +284,27 @@ def motor_idx():
         return 2
     return 0
 
+_mode_cached = -1        # 缓存的阵列类型（0 = 4 光电 / 1 = 循迹卡）；-1 = 本周期还没读
+
+def mode_refresh():
+    # 作废阵列类型缓存，让下一次 mode_idx() 重新读 E007
+    #   每个动作开头 / 每个巡线周期开头各调一次，所以「中途换阵列」照样立刻生效
+    global _mode_cached
+    _mode_cached = -1
+
 def mode_idx():
     # E007：7 = 循迹卡 -> 1 ；4（或其它）= 4 光电 -> 0
-    m = PID_FORCE_MODE
-    if m == 0:
-        m = rcu.GetData(PID_MODE_ADDR)
-    return 1 if m == PID_MODE_TRACE else 0
+    #   ★ 带缓存：use_trace() 在一个巡线周期里会被调十几次
+    #     （read_black 7 次、line_on 若干次、junction_detect 1 次…），
+    #     每次都去读一遍 E007 完全是浪费。缓存由 mode_refresh() 作废，
+    #     apply_param() / volt_update() 每周期刷新一次，行为不变。
+    global _mode_cached
+    if _mode_cached < 0:
+        m = PID_FORCE_MODE
+        if m == 0:
+            m = rcu.GetData(PID_MODE_ADDR)
+        _mode_cached = 1 if m == PID_MODE_TRACE else 0
+    return _mode_cached
 
 def param_idx():
     # 六组参数的下标 = 电机序号 * 2 + 阵列序号
@@ -290,6 +322,7 @@ def apply_param():
     # 4 光电示教过（cz_normed_ready()）时误差已归一化到 ±100，
     # 增益自动换用同一电机的循迹卡那一组，见参数表上方的说明
     global PID_KP, PID_KI, PID_KD
+    mode_refresh()           # 本周期重新读一次 E007，之后 use_trace() 全部走缓存
     mi = motor_idx()
     enc_rate_init(mi)        # 编码值标定尺（幂等；volt_update 里也会调一次）
     if PID_SET_CFG[0] == 1:
@@ -318,20 +351,6 @@ def line_color():
     # 0 = 白线，1 = 黑线
     return PID_CFG[0]
 
-def trace_set_color():
-    # 把巡线颜色同步给循迹卡（硬件级黑白线切换，官方 SetTraceV2I2CLineColor）
-    #   注意语义是反的：本扩展 0 = 白线 / 1 = 黑线，硬件 0 = 黑色 / 1 = 白色
-    #   任何一步失败都静默跳过：软件侧还有 trace_level() 那套少数派判定兜底，
-    #   所以这个调用只可能「帮上忙」，不可能「帮倒忙」。
-    if PID_TRACE_HW_COLOR != 1:
-        return
-    try:
-        if not use_trace():
-            return
-        trace.SetTraceV2I2CLineColor(PID_TRACE_PORT, 1 - line_color())
-    except:
-        pass
-
 def set_line_color(v):
     # 「初始化 巡线颜色」积木调用这个函数
     # 同时接受 0/1 和 "0"/"1"，防止生成器把下拉值当字符串传进来
@@ -339,14 +358,20 @@ def set_line_color(v):
         PID_CFG[0] = 0
     else:
         PID_CFG[0] = 1
-    trace_set_color()        # 顺手告诉循迹卡：现在跑的是黑线还是白线
 
 var_zhuan_wan_su_du = 40 # 「转到线」的转弯速度（固定 40）
 
 # 「转到线」的两段判定通道： [左转先到, 左转后到, 右转先到, 右转后到]
-#   4 光电 ： 左转 P1 -> P3      右转 P4 -> P2
+#   4 光电 ： 左转 P1 -> P2      右转 P4 -> P3
 #   循迹卡 ： 左转 ch1 -> ch4    右转 ch7 -> ch4
-PID_TURN_4 = [1, 3, 4, 2]
+#
+#  ★ 4 光电为什么只扫到相邻那一路（P2 / P3），不像循迹卡那样扫到 ch4：
+#    4 光电只有 4 路、间距大。如果全速扫到 P3 才停，线已经在 P3 上
+#    （中心偏右），再想「转正」只能往右多转，越转越偏。
+#    改成扫到 P2 就停（此时线在中心偏左），再交给 turn_settle() 慢速转，
+#    线正好落到 P2/P3 边界 = 阵列正中。右转对称（扫到 P3，转正段把线推到 P2/P3 边界）。
+#    循迹卡 7 路间距小，两段判定本身已经落在中心附近，所以扫到 ch4 就停，不做转正段。
+PID_TURN_4 = [1, 2, 4, 3]
 PID_TURN_7 = [1, 4, 7, 4]
 
 # 循迹卡重心法的位置权重：通道 1~7 对应 -3 ~ +3
@@ -412,18 +437,11 @@ _level_now   = -1        # 本周期实际使用的电平；-1 = 本周期还没
 #    自动退回二值判定 —— 所以这个功能坏不了事，最差就是回到老行为。
 PID_TRACE_ANALOG    = 1
 PID_TRACE_CONTRAST  = 300    # 7 路模拟值极差小于此值 -> 退回二值（0~4095 量程）
+PID_TRACE_ON        = 50     # 模拟值判压线的门槛：黑度 ≥ 这个值才算「压上了」
 _trace_raw = [0, 0, 0, 0, 0, 0, 0, 0]   # 本周期 7 路模拟值，下标 1~7
 _trace_lo  = 0                          # 本周期 7 路最小值
 _trace_hi  = 0                          # 本周期 7 路最大值
 _trace_ok  = False                      # 本周期极差够不够大（够大才用模拟值）
-
-# ------- 循迹卡：硬件级黑白线设置 -------
-#  循迹卡自己能按「黑线 / 白线」判断，不用软件去猜「读到几算压线」。
-#  打开之后，set_line_color() 会顺手把颜色告诉循迹卡，
-#  「压线电平判反」这类问题从根上消失。
-#    PID_TRACE_HW_COLOR = 1  开启（默认；失败不影响任何东西，照旧走软件判定）
-#                       = 0  关闭
-PID_TRACE_HW_COLOR = 1
 
 def trace_refresh():
     # 一次读 7 路模拟值，算极差，判断这一周期能不能用模拟值
@@ -665,16 +683,29 @@ def read_black(i):
     # 第 i 路的黑度：100 = 压得最深，0 = 没压线（只给循迹卡的重心法用）
     #   PID_TRACE_ANALOG = 1 且本周期极差够大 -> 用模拟值给出 1~100 的连续黑度
     #   否则退回二值 0 / 100（老行为）
-    #   脱线判断仍以二值 on_line() 为准：模拟值只负责回答「这一路压得有多深」，
-    #   不参与「到底压没压线」——避免直道上噪声被归一化放大成假压线。
     #   use_trace() 先挡一道：4 光电走的是差值法，不该进模拟值分支。
+    #
+    #  ★ 模拟值有效时不再调 on_line()。
+    #    黑度本身就是「这一路压得有多深」，拿同一个门槛 PID_TRACE_ON 判
+    #    「算不算压线」就够了，没必要再为每一路发一次 GetTraceV2I2CState。
+    #    这一条把每周期 7 次 I2C 事务直接砍掉，控制周期缩短近一半。
     if not use_trace():
         return 100 if on_line(i) else 0
-    if PID_TRACE_ANALOG != 1:
+    if PID_TRACE_ANALOG != 1 or not _trace_ok:
         return 100 if on_line(i) else 0
-    if not on_line(i):
+    v = trace_black(i)
+    if v < PID_TRACE_ON:
         return 0
-    return trace_black(i)
+    return v
+
+def line_on(i):
+    # 「第 i 路是否压线」的统一入口，给路口判断用
+    #   模拟值有效 -> 用黑度判，0 次 I2C
+    #   否则       -> 退回二值 on_line()，1 次 I2C
+    #   和 read_black() 用的是同一套判据，不会出现「重心法认为压了、路口判断认为没压」
+    if use_trace() and PID_TRACE_ANALOG == 1 and _trace_ok:
+        return trace_black(i) >= PID_TRACE_ON
+    return on_line(i)
 
 # ---------------- 电机死区：限幅 → 补偿 → 再限幅 ----------------
 def dead_zone(sp):
@@ -699,15 +730,24 @@ def gain_speed(turn, sp):
     return turn * (sp / PID_GAIN_SP)
 
 # ---------------- 大偏差自动降速（直角弯 / 急弯） ----------------
-def slow_speed(sp, err):
+def slow_speed(sp, err, derr=0.0):
     # 误差小（直线、缓弯）-> 系数 1.0，速度原样，手感不变
     # 误差大（直角弯、脱线）-> 基础速度线性降到 PID_SLOW_MIN 倍
     #   降速后「差速不变、前进变慢」，转弯半径同比变小，直角才拐得过去
     # 只对 ±100 量纲（循迹卡 / 示教过的 4 光电）调用；
     # 未示教的 4 光电误差是原始光值差（几百~几千），量纲对不上，不参与降速。
+    #
+    # derr = 本拍误差 - 上拍误差（可选，不传就等于关掉前馈）
+    #   弯道前馈：err 与 derr 同号 = |err| 还在变大 = 正在进弯，
+    #   这时用「|err| + |derr|×PID_SLOW_LEAD」当等效误差，提前进入减速区。
+    #   err 与 derr 反号（在收敛）或 derr=0 时不做任何放大，速度按原样恢复。
     if PID_SLOW_ERR <= 0 or sp <= 0:
         return sp
     a = math.fabs(err)
+    if PID_SLOW_LEAD > 0 and err * derr > 0:
+        a = a + math.fabs(derr) * PID_SLOW_LEAD
+        if a > 100.0:
+            a = 100.0
     if a <= PID_SLOW_ERR:
         return sp
     span = 100.0 - PID_SLOW_ERR
@@ -816,6 +856,7 @@ def volt_update():
     v = rcu.GetInVotage()
     if v > 0:
         PID_VOLT_K = PID_VOLT_REF / v
+    mode_refresh()
     enc_rate_init(-1)
 
 # ---------------- 速度控制（电压补偿 + 限幅 + 写电机） ----------------
@@ -951,8 +992,13 @@ def chai_zhi_xun_xian_once(su_du):
 
     # ---- 输出 ----
     # 大偏差降速：只对归一化后的 ±100 量纲做（未示教的原始光值差量纲对不上）
+    #   带弯道前馈：误差还在变大（正在进弯）时提前减速
     if cz_normed:
-        su_du = slow_speed(su_du, var_wu_cha_zhi)
+        if quiet or _cz_first or _cz_was_lost or now_lost:
+            derr = 0.0
+        else:
+            derr = var_wu_cha_zhi - _cz_last_err
+        su_du = slow_speed(su_du, var_wu_cha_zhi, derr)
     if cz_normed or line_color() == 1:
         # 归一化误差黑白线同号；黑线原始差值：误差为正表示线在左 -> 左轮减速
         speed_control(dead_zone(su_du - var_zhuan_dong_su_du),
@@ -1045,12 +1091,21 @@ def xunxian_once(speed=None):
         # 第一次运行 / 刚重新入线 / 路口缓冲期：跳过这一次 D
         # 否则 error 从 0 突跳到几十，D 项会被瞬间拉到满舵，把车猛地拽一下
         d_term = 0.0
+        skip_d = True
     else:
         d_term = PID_KD * (error - _pid_last_err)
+        skip_d = False
     _pid_first = False
 
     out = PID_KP * error + PID_KI * _pid_integral + d_term
-    speed = slow_speed(speed, error)      # 大偏差降速（直角弯）：差速不变、前进变慢
+    # 大偏差降速（直角弯）：差速不变、前进变慢
+    #   前馈用误差变化率：正在进弯（误差还在涨）时提前降速，出弯更早恢复。
+    #   上面跳过 D 的那几种情况误差会跳变，前馈一并不做。
+    if skip_d or now_lost:
+        derr = 0.0
+    else:
+        derr = error - _pid_last_err
+    speed = slow_speed(speed, error, derr)
     out = gain_speed(out, speed)          # 速度自适应（PID_GAIN_SP = 0 时不变）
     out = max(-PID_MAX_OUT, min(PID_MAX_OUT, out))
 
@@ -1081,9 +1136,9 @@ def junction_detect(jtype):
     left = True
     right = True
     for i in range(k):
-        if not on_line(i + 1):
+        if not line_on(i + 1):
             left = False        # 最左边第 i+1 路没压线
-        if not on_line(n - i):
+        if not line_on(n - i):
             right = False       # 最右边第 i+1 路没压线
     # 主线是否还在：正中心那一路（7 路取第 4 路，4 路取第 2/3 路）压线。
     # 真路口 = 横线 + 主线同时存在，主线一定压在阵列正中心；
@@ -1091,9 +1146,9 @@ def junction_detect(jtype):
     #（线段偏出去了，车正压在段沿上），这时候不是路口。
     # 只靠最外侧判据会把虚线误判成路口，车一到虚线就停。
     if n >= 7:
-        mid = on_line(4)
+        mid = line_on(4)
     else:
-        mid = on_line(2) or on_line(3)
+        mid = line_on(2) or line_on(3)
     if jtype == 1:
         return left and mid and not right
     if jtype == 2:
@@ -1185,9 +1240,14 @@ def xunxian_stop_junction(speed, jtype, adjust=0, align=0):
         jtype = jtype - 3
     # 找到路口立刻退出巡线循环：不再「开过路口区域」，
     # 停点就是压线那一刻的车身位置，横线正中间，不冲过线。
-    # PID_JUNC_HOLD：连续这么多周期命中才算真路口。
+    # PID_JUNC_HOLD：累计命中这么多周期才算真路口。
     #   虚线段偏到一侧造成的误判只持续一两个周期，挡得住；
     #   真路口是连续的横线，会持续命中，不受影响（最多晚两周期停）。
+    #   ★ 漏一拍不直接清零，只减 1：车在横线上时模拟值本来就会抖，
+    #     命中-漏一拍-命中 这种节奏如果清零，计数永远到不了 3，
+    #     车会压着横线继续往前开 —— 这正是「路口偶尔停不下来」的典型原因。
+    #     衰减 -1 之后，真路口（命中率 2/3 以上）稳定能攒够；
+    #     虚线（段-空-段交替）每段 +1 再 -1，净增长 0，照样挡得住。
     # 卡死保护：编码值连续 PID_GO_TIMEOUT 秒没增长 -> 双短声报警后退出，
     #   不会因为轮子被绊住 / 电机堵转转把比赛卡死在这里（官方同款防卡死）。
     hold = 0
@@ -1200,8 +1260,8 @@ def xunxian_stop_junction(speed, jtype, adjust=0, align=0):
             if hold >= PID_JUNC_HOLD:
                 junc_quiet_set()    # 过路口后开缓冲期：后面几拍不累积分、不算 D
                 break
-        else:
-            hold = 0
+        elif hold > 0:
+            hold = hold - 1
         if PID_GO_TIMEOUT > 0:
             d = wheel_dist()
             if d > last_dist:
@@ -1266,11 +1326,17 @@ def xunxian_distance(speed, bmp):
         d = wheel_dist()
         if d >= target:
             break
+        # ★ step 必须是无条件算出来的「本周期增量」，last_dist 也要无条件推进。
+        #   以前这两行都写在 if PID_GO_TIMEOUT > 0 里面：
+        #   一旦把停滞保护关掉（填 0），last_dist 就永远停在初值，
+        #   step 变成「累计距离」而不是「本周期走了多少」，
+        #   ramp() 的减速判据 remain <= 10*(step-creep) 会在第一拍就成立，
+        #   结果起步直接全速（失去匀加速）—— 起步打滑，巡线一起步就丢线。
         step = d - last_dist
+        last_dist = d
         if PID_GO_TIMEOUT > 0:
-            if d > last_dist:
-                last_dist = d
-                t0 = time.time()
+            if step > 0:
+                t0 = time.time()        # 有进展 -> 重新计时
             elif time.time() - t0 > PID_GO_TIMEOUT:
                 _stall_beep()
                 break
@@ -1318,10 +1384,12 @@ def xunxian_shoot(speed, bmp):
         d = wheel_dist()
         if d >= target:
             break
+        # step / last_dist 无条件推进，理由同 xunxian_distance 里的注释：
+        #   挂在停滞保护的 if 里会让「关掉保护」等于「失去匀加速」
         step = d - last_dist
+        last_dist = d
         if PID_GO_TIMEOUT > 0:
-            if d > last_dist:
-                last_dist = d
+            if step > 0:
                 t0 = time.time()
             elif time.time() - t0 > PID_GO_TIMEOUT:
                 _stall_beep()
@@ -1360,21 +1428,24 @@ def turn_settle_on():
     #   循迹卡 7 路间距小、分辨率高，两段判定已经够准，不掺和
     return PID_TURN_SETTLE == 1 and not use_trace()
 
-def turn_settle(ch, spl, spr):
-    # 「转到线」的转正段：换慢速继续往同一个方向转，直到第 ch 路离开线。
-    #   ch  = 「后到」那一路（左转是 P3 / 右转是 P2）
+def turn_settle(ch, nxt, spl, spr):
+    # 「转到线」的转正段：换慢速继续往同一个方向转，把线推到阵列正中。
+    #   ch  = 后到那一路（左转 P2 / 右转 P3）—— 线现在就压在这一路上
+    #   nxt = 再往前一路（左转 P3 / 右转 P2）—— 线继续转就会压上它
     #   spl / spr = 转正段的左右轮速度（带正负，方向和转弯段一致）
     #   返回 True = 转正了；False = 到保险丝还没等到（停在原地，不报警）
     #
-    #  为什么要「等它离开」：
-    #    两段判定停在「线刚压上后到那一路」，线还压在这一路的内侧边缘上，
-    #    车身差一点点才正对线。继续转到这一路彻底离开，
-    #    线就落到它外侧、更靠近阵列正中 —— 这才是转正。
+    #  停止条件用「ch 离开 **或** nxt 压上」两个，而不是只看 ch 离开：
+    #    线窄时：线从 ch 移到 nxt，ch 离开的那一刻 nxt 刚好压上，两者同时成立；
+    #    线宽时：线同时盖住 ch 和 nxt，nxt 会先压上，这时就该停了 ——
+    #            只等 ch 离开会多转半条线宽，直接转过头。
+    #    两个条件取「先到」，所以线窄线宽都停在中心附近。
+    #
     #  为什么换慢速：
     #    转正段要的是「精确停在边界」，速度 40 时一个控制周期能转过好几度，
     #    很容易一下冲过头。降到 PID_TURN_SETTLE_SP(20) 后判得更细。
     n = 0
-    while on_line(ch):
+    while on_line(ch) and not on_line(nxt):
         speed_control(dead_zone(spl), dead_zone(spr))
         n = n + 1
         if n > PID_TURN_SETTLE_MAX:
@@ -1382,7 +1453,9 @@ def turn_settle(ch, spl, spr):
     return True
 
 def turn_left_line():
-    # 左轮后退 + 右轮前进 -> 车身左转；线从最左侧扫入，扫到接近中间就停
+    # 左轮后退 + 右轮前进 -> 车身左转；线从最左侧扫入
+    #   4 光电：等 P1 -> 等 P2 -> 慢速转到 P2 离开（线落到 P2/P3 边界 = 正中）
+    #   循迹卡：等 ch1 -> 等 ch4 -> 停（不做转正段）
     volt_update()
     v = math.fabs(var_zhuan_wan_su_du)
     speed_control(dead_zone(v * (-1)), dead_zone(v))
@@ -1390,12 +1463,14 @@ def turn_left_line():
         if wait_on_line(turn_ch(1)):
             if turn_settle_on():
                 s = math.fabs(PID_TURN_SETTLE_SP)
-                turn_settle(turn_ch(1), -s, s)
+                turn_settle(turn_ch(1), 3, -s, s)    # ch = P2，再下一路 P3
     speed_control(0, 0)
     rcu.SetWaitForTime(0.1)
 
 def turn_right_line():
     # 左轮前进 + 右轮后退 -> 车身右转
+    #   4 光电：等 P4 -> 等 P3 -> 慢速转到 P3 离开（线落到 P2/P3 边界 = 正中）
+    #   循迹卡：等 ch7 -> 等 ch4 -> 停
     volt_update()
     v = math.fabs(var_zhuan_wan_su_du)
     speed_control(dead_zone(v), dead_zone(v * (-1)))
@@ -1403,7 +1478,7 @@ def turn_right_line():
         if wait_on_line(turn_ch(3)):
             if turn_settle_on():
                 s = math.fabs(PID_TURN_SETTLE_SP)
-                turn_settle(turn_ch(3), s, -s)
+                turn_settle(turn_ch(3), 2, s, -s)    # ch = P3，再下一路 P2
     speed_control(0, 0)
     rcu.SetWaitForTime(0.1)
 
@@ -1476,7 +1551,10 @@ def align_line(mode, speed=0, limit=0):
     #
     #  原理：探头阵列在车头。车头往右偏时阵列左端更靠前，会先碰到横线，
     #        于是出现「左压、右不压」；这时左转（左轮后退）就能转回来。
-    #        所以规则就一句话：哪一侧没压线，就往哪一侧转。
+    #        所以规则就一句话：哪一侧已经压线，就往那一侧转（把车身拉回来）。
+    #        ★ 这一句以前写成了「哪一侧没压线就往哪一侧转」，方向正好反了，
+    #          两侧对齐时会越转越偏、一直转到转角上限然后双短声。
+    #          现在按物理推导修正，并留了 PID_ALIGN_FLIP 供传感器装反时整体翻转。
     mode = int(mode)
     if mode < 1 or mode > 3:
         return False
@@ -1511,7 +1589,12 @@ def align_line(mode, speed=0, limit=0):
         elif mode == 2:
             go_left = False
         else:
-            go_left = not l            # 左边没压 -> 左转去够
+            # 两侧对齐：左侧已压线 = 车头偏右 = 往左转修正（往右转只会越转越偏）
+            #   PID_ALIGN_FLIP = 1 整体反向，传感器阵列装反时用
+            if PID_ALIGN_FLIP == 1:
+                go_left = not l
+            else:
+                go_left = l
         if go_left:
             _spin(-v, v)
         else:
@@ -1565,11 +1648,15 @@ def go_straight(sp, bmp):
         d = wheel_dist()
         if d >= target:
             break                       # 走够了
+        # ★ step / last_dist 无条件推进。
+        #   原来写在 if PID_GO_TIMEOUT > 0 里，关掉停滞保护（填 0）后
+        #   last_dist 不再更新，step 变成累计距离，ramp() 第一拍就判「该减速了」，
+        #   起步直接全速 —— 匀加速失效，起步打滑。
         step = d - last_dist            # 刚过去这一周期走过的编码值
+        last_dist = d
         if PID_GO_TIMEOUT > 0:
-            if d > last_dist:
-                last_dist = d           # 有进展 -> 重新计时
-                t0 = time.time()
+            if step > 0:
+                t0 = time.time()        # 有进展 -> 重新计时
             elif time.time() - t0 > PID_GO_TIMEOUT:
                 _go_stalled = True      # 停滞超时 -> 双短声报警后跳出，下面照常停车
                 _stall_beep()
@@ -1682,9 +1769,11 @@ def turn_bmz(spl, spr, bmp):
 #                短鸣时长 PID_JUNC_BEEP_T，默认 0.06 秒
 # 转到线     :  turn_left_line() / turn_right_line()
 #                两段判定：先到那一路压线 -> 后到那一路压线 -> 停
-#                4 光电通道：左转 P1->P3，右转 P4->P2；循迹卡：左转 ch1->ch4，右转 ch7->ch4
-#                转正段（只对 4 光电）：PID_TURN_SETTLE = 1（默认）两段之后换慢速再转，
-#                        直到后到那一路离开线，让线落到阵列正中；= 0 关闭
+#                4 光电通道：左转 P1->P2，右转 P4->P3；循迹卡：左转 ch1->ch4，右转 ch7->ch4
+#                转正段（只对 4 光电）：PID_TURN_SETTLE = 1（默认）两段之后换慢速继续同向转，
+#                        直到「后到那一路离开」或「再往前一路压上」，线落到 P2/P3 边界=正中
+#                        （两个条件取先到：线窄时同时成立，线宽时后一个先成立，不会转过头）
+#                        = 0 关闭，停在 P2/P3（略偏一点）
 #                转正段转速 PID_TURN_SETTLE_SP(20)，保险丝 PID_TURN_SETTLE_MAX(200)
 #                转弯速度固定 var_zhuan_wan_su_du(40)，要改就改这个变量
 # 车身对齐   :  align_line(3)   1=只对左边 2=只对右边 3=两侧都压线
@@ -1698,6 +1787,9 @@ def turn_bmz(spl, spr, bmp):
 #                和「+冲出」的纯直行冲出略有不同。
 #                上面这两块都已无积木入口，想彻底瘦身可以整段删掉，别处不引用。
 # 增益速度自适应 : PID_GAIN_SP，填 0 关闭；填 50 = 速度 50 系数 1、速度 100 系数 2
+# 大偏差降速 :  PID_SLOW_ERR(60) 误差超过它开始降速，PID_SLOW_MIN(0.4) 满量程保留比例
+#                弯道前馈 PID_SLOW_LEAD(1.0)：误差还在变大时按变化率放大等效误差，
+#                进弯提前减速、出弯提前恢复；填 0 退回只看当前误差
 # 路口缓冲期 :  PID_JUNC_QUIET，填 0 关闭；填 3~8 = 过路口后几拍不累积分、不算 D
 # 脱线饱和兜底 :  PID_CZ_SAT_LO / HI，官方口径「贴量程两端 = 这路没看到线」
 #                循迹卡 0~255 用默认 2 / 254；4 光电若白底会读到量程边界就把 HI 调大

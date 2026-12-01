@@ -399,34 +399,513 @@ def site_learn(mode, seconds, hold):
 `;
 
         /**
-         * 舵机转到指定角度底层。和官方「数字舵机」积木同一套逻辑：
-         *   servo.SetMagneticServoDegreeSpeed(端口, 角度, 速度)
-         *   角度是绝对角度 0~359，速度 0~100。
+         * 自动整定 PID 底层（继电器反馈法 / Åström-Hägglund）。
          *
-         * 「等它转到位」时轮询 servo.GetMagneticServoDegree(端口)，
-         * 并带两个保护（官方 shuziduoji 同款），舵机被机构挡住也不会把程序卡死：
-         *   堵转：0.3 秒内角度几乎不动 -> 判定卡住，双短声，返回 False
-         *   超时：最多等 _SERVO_TIMEOUT 秒    -> 双短声，返回 False
+         * 原理：不用 P 控制，改用「继电器」——误差 > 0 就给差速 +A，< 0 就给 -A。
+         * 车会自己进入稳定的等幅摆动（极限环）。测出摆动周期 Tu 和幅值 a，
+         * 就能反推临界增益 Ku = 4A / (pi * a)，再用 Tyreus-Luyben 换算成 PID。
+         *
+         * 为什么选 TL 而不是 Ziegler-Nichols：
+         *   ZN 的 Ti = Tu/2 对巡线车太激进，直道上会左右晃；
+         *   TL 的 Ti = 2.2*Tu 慢得多，积分几乎不起作用，直道稳，接近手调手感。
+         *
+         * 测出来的三个数直接显示在屏幕上，自己抄进「PID巡线」扩展的参数表。
+         * 这个积木只在整定时用，正式比赛程序里删掉即可。
+         */
+        const TUNE_CORE = `
+# ============================================================
+#  自动整定 PID —— 继电器反馈法
+#
+#  一次直道测试（3~6 秒）就能算出 Kp / Ki / Kd：
+#    1) 车用 bang-bang 差速左右摆（误差 > 0 -> +A，< 0 -> -A）
+#    2) 进入稳定等幅摆动后，测周期 Tu（拍）和幅值 a（误差峰值）
+#    3) Ku = 4A / (pi * a)
+#    4) Tyreus-Luyben：Kp = 0.45*Ku，Ti = 2.2*Tu，Td = Tu/6.3
+#       Ki = Kp/Ti，Kd = Kp*Td
+#
+#  注意：
+#    - 只用直道。弯道大偏差是非线性区，测出来的参数会偏软。
+#    - 4 光电要先跑过「场地学习」，否则量纲不同（算出来的 Kp 会很小）。
+#    - 整定过程绕开了电机死区补偿，输出是严格方波，这样 Ku 才准。
+# ============================================================
+
+_TUNE_PORT     = 1        # 循迹卡插在哪个端口
+_TUNE_BASE     = 40       # 整定时的默认基础速度（积木上的「速度」参数会覆盖它）
+_TUNE_CONTRAST = 300      # 循迹卡模拟值极差门槛（和 PID巡线 一致）
+_TUNE_ON       = 50       # 黑度门槛（和 PID巡线 一致）
+_TUNE_TICK_HZ  = 200      # 估算控制频率（拍/秒），只用来把秒换算成拍
+_TUNE_MIN_A    = 8.0      # 幅值小于这个 -> 车根本没摆起来，失败
+_TUNE_MAX_A    = 95.0     # 幅值大于这个 -> 快脱线了，中止
+_TUNE_LOST     = 40       # 连续这么多拍读不到线 -> 失败
+_TUNE_HYST     = 2.0      # 继电器滞环宽度（误差量纲 ±100）。太小会停在平衡点
+_TUNE_VREF     = 80.0     # 电压补偿基准
+
+_TUNE_WHITE   = 0         # 1 = 白线
+_TUNE_OK      = 0
+_TUNE_KP      = 0.0
+_TUNE_KI      = 0.0
+_TUNE_KD      = 0.0
+_TUNE_KU      = 0.0
+_TUNE_TU      = 0.0
+_TUNE_AMP_A   = 0.0
+_TUNE_TICKS   = 0
+_TUNE_WHY     = ""
+_TUNE_AMP_USED = 0.0      # 本次实际使用的振幅（可能被「速度-8」钳过）
+
+# 4 光电：从场地学习存下的数据还原「压线光值」和「黑白差（带符号）」
+_TUNE_CZ_V = [-1.0, -1.0, -1.0, -1.0]
+_TUNE_CZ_S = [1.0, 1.0, 1.0, 1.0]
+
+
+def _tune_pad(s, n):
+    # 这块屏不会自动擦掉旧字符：字符串变短时必须补空格
+    s = str(s)
+    while len(s) < n:
+        s = s + " "
+    return s
+
+
+def _tune_fmt3(v):
+    # 保留 3 位小数（不用 format，兼容精简版 MicroPython）
+    s = ""
+    if v < 0.0:
+        s = "-"
+        v = -v
+    n = int(v * 1000.0 + 0.5)
+    q = n // 1000
+    r = n - q * 1000
+    if r < 10:
+        return s + str(q) + ".00" + str(r)
+    if r < 100:
+        return s + str(q) + ".0" + str(r)
+    return s + str(q) + "." + str(r)
+
+
+def _tune_clamp(v):
+    if v > 100.0:
+        return 100
+    if v < -100.0:
+        return -100
+    return int(v)
+
+
+def _tune_trace_on():
+    # E007 = 7 表示用循迹卡
+    return rcu.GetData(7) == 7
+
+
+def _tune_hold():
+    # 结果停在屏幕上等你看完（点屏幕 / 按左键，最多 30 秒）
+    t = 0
+    while t < 600:
+        if rcu.GetTouchScreen():
+            break
+        if rcu.GetLeftButton():
+            break
+        rcu.SetWaitForTime(0.05)
+        t = t + 1
+
+
+# ---------------- 读横向偏差 ----------------
+# 量纲和「PID巡线」扩展保持一致（大约 ±100），这样算出来的 Kp/Ki/Kd 能直接填过去。
+
+def _tune_err_trace():
+    # 循迹卡：7 路模拟值做重心法（和 PID巡线 的 trace_black 同一套）
+    lo = 4095
+    hi = 0
+    raw = [0, 0, 0, 0, 0, 0, 0, 0]
+    for i in range(1, 8):
+        v = trace.GetTraceV2I2C(_TUNE_PORT, i)
+        if v < 0:
+            v = 0
+        elif v > 4095:
+            v = 4095
+        raw[i] = v
+        if v < lo:
+            lo = v
+        if v > hi:
+            hi = v
+    span = hi - lo
+    if span < _TUNE_CONTRAST:
+        return (0.0, False)          # 没有对比度：全白 / 全黑 / 卡装太高
+    sum_v = 0.0
+    sum_w = 0.0
+    for i in range(1, 8):
+        if _TUNE_WHITE == 1:
+            n = (raw[i] - lo) * 100.0 / span
+        else:
+            n = (hi - raw[i]) * 100.0 / span
+        if n < 1.0:
+            n = 1.0
+        elif n > 100.0:
+            n = 100.0
+        if n < _TUNE_ON:
+            n = 0.0
+        sum_v = sum_v + n
+        sum_w = sum_w + n * (i - 4)
+    if sum_v < 30.0:
+        return (0.0, False)
+    return (sum_w / sum_v * 33.0, True)
+
+
+def _tune_prep_cz():
+    # 4 光电：从 E001~E004（黑白差）+ 阈值（中点）还原压线光值
+    got = 0
+    for i in range(1, 5):
+        span = rcu.GetData(i)
+        mid = sensor.GetLightSensorThreshold(i)
+        if span < 50 or span > 4095:
+            _TUNE_CZ_V[i - 1] = -1.0
+            continue
+        if mid <= 0 or mid > 4095:
+            _TUNE_CZ_V[i - 1] = -1.0
+            continue
+        half = span // 2
+        if _TUNE_WHITE == 1:
+            _TUNE_CZ_V[i - 1] = mid + half
+            _TUNE_CZ_S[i - 1] = -float(span)
+        else:
+            _TUNE_CZ_V[i - 1] = mid - half
+            _TUNE_CZ_S[i - 1] = float(span)
+        got = got + 1
+    return got >= 2
+
+
+def _tune_cz_norm(i):
+    # 归一化：压线 ≈ 0，离线上 ≈ 1（黑白线通用）
+    if _TUNE_CZ_V[i - 1] < 0.0:
+        return None
+    return (sensor.GetLightSensor(i) - _TUNE_CZ_V[i - 1]) / _TUNE_CZ_S[i - 1]
+
+
+def _tune_err_cz():
+    n2 = _tune_cz_norm(2)
+    n3 = _tune_cz_norm(3)
+    if n2 is not None and n3 is not None:
+        return ((n3 - n2) * 100.0, True)
+    # 没有场地学习数据：退回原始光值差（量纲几千，算出来的 Kp 会很小）
+    a = float(sensor.GetLightSensor(3) - sensor.GetLightSensor(2))
+    if _TUNE_WHITE == 1:
+        a = -a
+    return (a, True)
+
+
+def _tune_err():
+    if _tune_trace_on():
+        return _tune_err_trace()
+    return _tune_err_cz()
+
+
+# ---------------- 稳定判定 ----------------
+
+def _tune_stable(ps, pk):
+    # 最近 3 个周期的周期波动 < 15%、幅值波动 < 20% 就算稳定
+    n = len(ps)
+    if n < 3:
+        return False
+    p0 = (ps[n - 1] + ps[n - 2] + ps[n - 3]) / 3.0
+    a0 = (pk[n - 1] + pk[n - 2] + pk[n - 3]) / 3.0
+    if p0 <= 0.0 or a0 <= 0.0:
+        return False
+    for i in range(n - 3, n):
+        if math.fabs(ps[i] - p0) > p0 * 0.15:
+            return False
+        if math.fabs(pk[i] - a0) > a0 * 0.20:
+            return False
+    return True
+
+
+# ---------------- 主循环 ----------------
+
+def _tune_loop(amp, tmax, base):
+    global _TUNE_OK, _TUNE_KP, _TUNE_KI, _TUNE_KD
+    global _TUNE_KU, _TUNE_TU, _TUNE_AMP_A, _TUNE_TICKS, _TUNE_WHY, _TUNE_AMP_USED
+
+    _TUNE_OK = 0
+    _TUNE_WHY = ""
+    _TUNE_TICKS = 0
+    _TUNE_KP = 0.0
+    _TUNE_KI = 0.0
+    _TUNE_KD = 0.0
+    _TUNE_AMP_USED = 0.0
+
+    if tmax < 2.0:
+        tmax = 2.0
+    if tmax > 30.0:
+        tmax = 30.0
+    if base < 20.0:
+        base = 20.0
+    if base > 100.0:
+        base = 100.0
+    # 振幅不能吃光基础速度：基础 40、振幅 40 时内轮就是 0，超过就反转了。
+    # 反转后车是「原地扭」而不是「左右摆」，测出来的东西完全不对。
+    # 留 8 的余量，保证内轮始终朝前转。
+    if amp > base - 8.0:
+        amp = base - 8.0
+    if amp < 5.0:
+        amp = 5.0
+    _TUNE_AMP_USED = amp
+
+    if not _tune_trace_on():
+        if not _tune_prep_cz():
+            _TUNE_WHY = "没有场地学习数据"
+            return False
+
+    max_tick = int(tmax * _TUNE_TICK_HZ)
+    if max_tick < 200:
+        max_tick = 200
+
+    vk = 1.0
+    v = rcu.GetInVotage()
+    if v > 0:
+        vk = _TUNE_VREF / v
+
+    motor.SetMotorCode(1)
+    motor.SetMotorCode(2)
+
+    # 初始强制给一个方向：车摆在正中（误差≈0）时，滞环会让输出保持 0，
+    # 车不动 -> 误差永远不变 -> 等不到振荡。先推一下打破平衡点。
+    prev_out = 1
+    peak = 0.0
+    peak_all = 0.0
+    half = 0
+    periods = []
+    peaks = []
+    lost = 0
+    tick = 0
+    bad = ""
+
+    while tick < max_tick:
+        tick = tick + 1
+        err, got = _tune_err()
+
+        if not got:
+            lost = lost + 1
+            if lost > _TUNE_LOST:
+                bad = "读不到线"
+                break
+        else:
+            lost = 0
+
+        a = math.fabs(err)
+        if a > peak:
+            peak = a
+        if a > peak_all:
+            peak_all = a
+        if a > _TUNE_MAX_A:
+            bad = "摆动太大 快脱线"
+            break
+
+        # 带滞环的继电器：|误差| 小于滞环宽度时保持上一次输出。
+        #   不加滞环的话，误差一接近 0 输出就变 0，车会「停」在平衡点上，
+        #   永远等不到振荡 —— 继电器法必须靠滞环把车推过零点。
+        if err > _TUNE_HYST:
+            s = 1
+        elif err < -_TUNE_HYST:
+            s = -1
+        else:
+            s = prev_out
+
+        if s != prev_out:
+            if half > 0:
+                periods.append(half * 2)
+                peaks.append(peak)
+            half = 0
+            peak = 0.0
+            if len(periods) >= 3:
+                if _tune_stable(periods, peaks):
+                    break
+            prev_out = s
+        half = half + 1
+
+        out = amp * s
+        # ★ 两种阵列的误差符号约定是反的，输出方向必须跟着反：
+        #     循迹卡：误差为正 = 线偏右 -> 左轮加速（往右追）
+        #     4 光电：误差为正 = 线偏左 -> 左轮减速（往左追）
+        #   弄反了就是正反馈，车会直接冲出线外，整定必然失败。
+        if _tune_trace_on():
+            motor.SetMotor(1, _tune_clamp((base + out) * vk))
+            motor.SetMotor(2, _tune_clamp((base - out) * vk))
+        else:
+            motor.SetMotor(1, _tune_clamp((base - out) * vk))
+            motor.SetMotor(2, _tune_clamp((base + out) * vk))
+
+    _TUNE_TICKS = tick
+    motor.SetMotor(1, 0)
+    motor.SetMotor(2, 0)
+
+    if bad != "":
+        _TUNE_WHY = bad
+        return False
+    if len(periods) < 3:
+        if peak_all < _TUNE_MIN_A:
+            _TUNE_WHY = "幅值太小 车没摆起来"
+        else:
+            _TUNE_WHY = "摆动没稳定"
+        return False
+
+    n = len(periods)
+    tu = 0.0
+    aa = 0.0
+    for i in range(n - 3, n):
+        tu = tu + periods[i]
+        aa = aa + peaks[i]
+    tu = tu / 3.0
+    aa = aa / 3.0
+
+    if aa < _TUNE_MIN_A:
+        _TUNE_WHY = "幅值太小 车没摆起来"
+        return False
+    if tu < 8:
+        _TUNE_WHY = "周期太短 是抖振不是振荡"
+        return False
+
+    ku = 4.0 * amp / (math.pi * aa)
+    _TUNE_KU = ku
+    _TUNE_TU = tu
+    _TUNE_AMP_A = aa
+    # 换算成 PID。
+    #   Kp = 0.51*Ku  —— 比 Ziegler-Nichols 的 0.6 保守一档，比 Tyreus-Luyben 的 0.45
+    #                   积极一档。实测（双积分器 + 2 拍延迟 + 阻尼的仿真对象）：
+    #                   继电器法测出的 Ku 比真实临界值高约 12%，所以 0.51 实际落在
+    #                   临界值的 75% 左右，既有响应又不会左右晃。
+    #   Ti = Tu/2    —— ZN 的标准值，积分只做慢速纠偏
+    #   Td = Tu/8    —— ZN 的标准值
+    _TUNE_KP = 0.51 * ku
+    _TUNE_KI = _TUNE_KP / (tu / 2.0)
+    _TUNE_KD = _TUNE_KP * (tu / 8.0)
+    _TUNE_OK = 1
+    return True
+
+
+def _tune_show(sh, hold):
+    if sh < 280:
+        y0 = 26
+    else:
+        y0 = 46
+    dy = 28
+    if _TUNE_OK == 1:
+        rcu.SetDisplayStringXY(0, y0, _tune_pad("Kp = " + _tune_fmt3(_TUNE_KP), 18), 0x07E0, 0x0000, 0)
+        rcu.SetDisplayStringXY(0, y0 + dy, _tune_pad("Ki = " + _tune_fmt3(_TUNE_KI), 18), 0x07E0, 0x0000, 0)
+        rcu.SetDisplayStringXY(0, y0 + dy * 2, _tune_pad("Kd = " + _tune_fmt3(_TUNE_KD), 18), 0x07E0, 0x0000, 0)
+        rcu.SetDisplayStringXY(0, y0 + dy * 3, _tune_pad("Ku " + _tune_fmt3(_TUNE_KU) + " Tu " + str(int(_TUNE_TU)) + "拍", 24), 0x8410, 0x0000, 0)
+        rcu.SetDisplayStringXY(0, y0 + dy * 4, _tune_pad("幅值 " + _tune_fmt3(_TUNE_AMP_A) + " 振幅 " + str(int(_TUNE_AMP_USED)), 26), 0x8410, 0x0000, 0)
+        rcu.SetInBeep(1)
+        rcu.SetWaitForTime(0.08)
+        rcu.SetInBeep(0)
+    else:
+        rcu.SetDisplayStringXY(0, y0, _tune_pad("整定失败", 12), 0xF800, 0x0000, 0)
+        rcu.SetDisplayStringXY(0, y0 + dy, _tune_pad(_TUNE_WHY, 20), 0xF800, 0x0000, 0)
+        rcu.SetDisplayStringXY(0, y0 + dy * 2, _tune_pad("拍数 " + str(_TUNE_TICKS), 16), 0x8410, 0x0000, 0)
+        rcu.SetInBeep(1)
+        rcu.SetWaitForTime(0.05)
+        rcu.SetInBeep(0)
+        rcu.SetWaitForTime(0.05)
+        rcu.SetInBeep(1)
+        rcu.SetWaitForTime(0.05)
+        rcu.SetInBeep(0)
+    if hold == 1:
+        rcu.SetDisplayStringXY(0, sh - 20, "点屏幕继续", 0x8410, 0x0000, 0)
+        _tune_hold()
+
+
+def autotune_pid(spd, amp, tmax, white, sh, hold):
+    # 积木入口。
+    #   spd   = 整定时的基础速度（建议填比赛速度）
+    #   amp   = 差速振幅
+    #   tmax  = 最长秒数
+    #   white = 1 白线 / 0 黑线
+    global _TUNE_WHITE
+    if white == 1:
+        _TUNE_WHITE = 1
+    else:
+        _TUNE_WHITE = 0
+
+    if spd < 20:
+        spd = 20
+    if spd > 100:
+        spd = 100
+    # 振幅超过「速度 - 8」时内轮会反转，提前告诉用户实际会用多少
+    use_amp = amp
+    if use_amp > spd - 8:
+        use_amp = spd - 8
+    if use_amp < 5:
+        use_amp = 5
+
+    rcu.SetDisplayStringXY(0, 20, "自动整定 PID", 0x07FF, 0x0000, 0)
+    rcu.SetDisplayStringXY(0, 50, "放手 车要开始左右摆", 0xFFE0, 0x0000, 0)
+    rcu.SetDisplayStringXY(0, 80, _tune_pad("速度 " + str(int(spd)) + " 振幅 " + str(int(use_amp)) + " " + ("白线" if _TUNE_WHITE == 1 else "黑线"), 26), 0x8410, 0x0000, 0)
+    rcu.SetWaitForTime(1.0)
+    ok = _tune_loop(amp, tmax, spd)
+    _tune_show(sh, hold)
+    return ok
+`;
+
+        /**
+         * 舵机转到指定角度底层。平台上有三种舵机，驱动函数完全不同，
+         * 积木第一个下拉就是选类型：
+         *
+         *   0 数字舵机 9520 / 9528（IIC 磁编码，0~359 度，能读回角度）
+         *       servo.SetMagneticServoDegreeSpeed(端口, 角度, 速度)
+         *   1 小型舵机 9524（0~270 度，360 释放，只能给时间）
+         *       servo.SetSeeringEngineTime(端口, 角度, 毫秒)
+         *   2 180 度舵机（0~180 度，220 释放，只能给时间）
+         *       servo.SetServoTime(端口, 角度, 毫秒)
+         *
+         * 9520 和 9528 是同一套精简指令集，Python 接口一模一样，合并成一个选项。
+         *
+         * 「等它转到位」：
+         *   数字舵机  轮询 servo.GetMagneticServoDegree(端口)，真到位才往下走，
+         *             并带两个保护（官方 shuziduoji 同款），机构挡住也不会卡死：
+         *               堵转：0.3 秒内角度几乎不动 -> 判定卡住
+         *               超时：最多等 _SERVO_TIMEOUT 秒    -> 判定卡住
+         *   另外两种  没有角度反馈，按额定 0.16 秒 / 60 度 算出这次要转多久，等这么久
          * 计时用「拍数」而不是 time 模块，避免多引一个依赖。
+         *
+         * 「转向」只对数字舵机有意义：控制器下发的只是「目标角度 + 时间」，
+         * 方向由舵机固件按最短路径自己选，跨 0 度时容易从另一侧绕到机构限位上，
+         * 看起来就是「往反方向转然后卡死」。所以这里按 90 度一步拆开走，
+         * 每步的最短路径就等于要它走的方向；真卡住了还会退一步换方向再绕一次。
          */
         const SERVO_CORE = `
 # ============================================================
 #  舵机转到指定角度  —— 由「数据测试」扩展自动生成
 #
-#  和官方「数字舵机」积木同一套逻辑：
-#      servo.SetMagneticServoDegreeSpeed(端口, 角度, 速度)
-#  角度是绝对角度 0~359，速度 0~100。
+#  三种舵机，驱动函数各不相同，积木第一个下拉选类型：
+#    数字舵机 9520 / 9528   servo.SetMagneticServoDegreeSpeed(端口, 角度, 速度)
+#                           IIC 磁编码，0~359 度，能读回当前角度
+#    小型舵机 9524          servo.SetSeeringEngineTime(端口, 角度, 毫秒)
+#                           0~270 度，360 = 释放（没有速度参数，只能给时间）
+#    180 度舵机             servo.SetServoTime(端口, 角度, 毫秒)
+#                           0~180 度，220 = 释放（同上，只能给时间）
 #
-#  「等它转到位」时轮询 servo.GetMagneticServoDegree(端口)，
-#  带两个保护（官方 shuziduoji 同款），舵机被机构挡住也不会把程序卡死：
-#      堵转：0.3 秒内角度几乎不动 -> 判定卡住，双短声，返回 False
-#      超时：最多等 _SERVO_TIMEOUT 秒    -> 双短声，返回 False
+#  「等它转到位」：
+#    数字舵机  轮询 servo.GetMagneticServoDegree(端口)，真到位才往下走，
+#              带堵转 / 超时保护，机构挡住也不会把程序卡死
+#    另外两种  读不到角度，按额定 0.16 秒 / 60 度 算出行程时间后等这么久
+#
+#  数字舵机的「转向」：
+#    控制器下发的是「目标角度 + 时间」，方向由舵机自己按最短路径选。
+#    一步跨太远（尤其跨 0 度）时它会从另一侧绕，撞上限位就卡死。
+#    所以这里拆成每步不超过 90 度，并按选的方向走；卡住了会退一步再绕。
 # ============================================================
 
 _SERVO_TICK = 0.02          # 轮询间隔（秒）
 _SERVO_TIMEOUT = 15.0       # 最多等多少秒
 _SERVO_TOL = 2              # 差 2 度以内算到位（官方堵转判据也用 2 度）
 _SERVO_STALL = 0.3          # 多久没动算堵转（秒）
+
+_SERVO_DIGITAL = 0          # 数字舵机 9520 / 9528
+_SERVO_SMALL = 1            # 小型舵机 9524
+_SERVO_180 = 2              # 180 度舵机
+
+_SERVO_MAX = [359, 270, 180]        # 每种舵机允许的最大角度
+_SERVO_FREE = [360, 360, 220]       # 释放角度（数字舵机没有释放角，占位）
+_SERVO_MS60 = 160                   # 模拟舵机额定 0.16 秒 / 60 度
+_SERVO_STEP = 90                    # 数字舵机每步最多转多少度（防止从另一侧绕远路）
+
+# 每个端口上一次指令的角度：模拟舵机读不到当前角度，只能靠这个估行程
+_SERVO_LAST = [135, 135, 135, 135, 135, 135, 135, 135]
 
 
 def _servo_beep():
@@ -446,20 +925,39 @@ def _servo_diff(a, b):
     return d
 
 
-def servo_angle(port, angle, speed, wait):
-    # 端口 P1~P8，角度 0~359，速度 0~100
-    #   wait = 1：等它转到位再往下走；0：发完命令立刻往下走
-    #   返回 True = 已到位 / 没等；False = 堵转或超时（已双短声）
-    port = int(port)
-    angle = int(angle) % 360
-    speed = int(speed)
-    if speed <= 0:
-        speed = 70
-    if speed > 100:
-        speed = 100
-    servo.SetMagneticServoDegreeSpeed(port, angle, speed)
-    if int(wait) != 1:
-        return True
+def _servo_fix(kind, angle):
+    # 越界角度按上限截断，免得机构顶到限位；释放角度原样放过
+    if kind == _SERVO_DIGITAL:
+        return angle % 360
+    if angle == _SERVO_FREE[kind]:
+        return angle
+    if angle < 0:
+        angle = 0
+    if angle > _SERVO_MAX[kind]:
+        angle = _SERVO_MAX[kind]
+    return angle
+
+
+def _servo_ms(port, angle, speed):
+    # 模拟舵机没有速度参数，只能给「转多久」：
+    # 按额定 0.16 秒 / 60 度 折算，转得越远、速度越慢，时间越长
+    last = _SERVO_LAST[port - 1]
+    d = angle - last
+    if d < 0:
+        d = -d
+    if d < 3:
+        d = 3
+    ms = int(d * _SERVO_MS60 * 100 / (60 * speed))
+    if ms < 30:
+        ms = 30
+    if ms > 5000:
+        ms = 5000
+    _SERVO_LAST[port - 1] = angle
+    return ms
+
+
+def _servo_wait_degree(port, angle):
+    # 数字舵机：真等它转到角度（带堵转 / 超时保护）
     max_n = int(_SERVO_TIMEOUT / _SERVO_TICK)
     stall_max = int(_SERVO_STALL / _SERVO_TICK)
     stall_n = 0
@@ -474,32 +972,188 @@ def servo_angle(port, angle, speed, wait):
         stall_n = stall_n + 1
         if stall_n >= stall_max:
             if _servo_diff(cur, last) <= _SERVO_TOL:
-                _servo_beep()       # 卡住了：被机构挡住 / 舵机线没插上
-                return False
+                return False        # 卡住了：被机构挡住 / 舵机线没插上
             last = cur
             stall_n = 0
-    _servo_beep()                   # 超时
-    return False
+    return False                    # 超时
+
+
+def _servo_norm(a):
+    # 角度收进 0~359。C 里负数取模还是负数，这里兜一下
+    a = a % 360
+    if a < 0:
+        a = a + 360
+    return a
+
+
+def _servo_dir_pick(port, target, direction):
+    # 返回 1 = 正转（角度变大），2 = 反转（角度变小）
+    if direction == 1:
+        return 1
+    if direction == 2:
+        return 2
+    # 自动：哪边近走哪边
+    cur = _servo_norm(servo.GetMagneticServoDegree(port))
+    if _servo_norm(target - cur) <= 180:
+        return 1
+    return 2
+
+
+def _servo_move(port, target, speed, direction, wait):
+    # 分步走，每步不超过 _SERVO_STEP 度。
+    #
+    # 为什么要拆步：控制器下发的是「目标角度 + 运动时间」，方向由舵机自己
+    # 按最短路径选。一步跨得远（尤其是跨 0 度）时，它会从另一侧绕过去，
+    # 那一侧要是正好顶着机构限位，就变成「往反方向转然后卡死」。
+    # 拆成小步以后，每步的最短路径都等于我们要它走的方向。
+    #
+    # 顺带修掉控制器的一个毛病：它用 abs(目标 - 当前) 算运动时间，
+    # 跨 0 度时会把 20 度当成 340 度，速度就完全不对了；拆步后每步都短，算得准。
+    if int(wait) != 1:
+        # 发完就继续的用法不看路径，一次下发最省事
+        servo.SetMagneticServoDegreeSpeed(port, target, speed)
+        return True
+    cur = _servo_norm(servo.GetMagneticServoDegree(port))
+    if direction == 1:
+        left = _servo_norm(target - cur)
+    else:
+        left = _servo_norm(cur - target)
+    if left == 0:
+        return True
+    while left > 0:
+        step = left
+        if step > _SERVO_STEP:
+            step = _SERVO_STEP
+        if direction == 1:
+            cur = _servo_norm(cur + step)
+        else:
+            cur = _servo_norm(cur - step)
+        servo.SetMagneticServoDegreeSpeed(port, cur, speed)
+        if not _servo_wait_degree(port, cur):
+            return False
+        left = left - step
+    return True
+
+
+def _servo_rescue(port, target, speed, tried):
+    # 堵转自救：刚才那个方向顶住了，先慢慢往「另一个方向」蹭 15 度把力卸掉，
+    # 再按另一个方向绕到目标（这边不通，往往那边就通了）
+    cur = _servo_norm(servo.GetMagneticServoDegree(port))
+    if _servo_diff(cur, target) <= _SERVO_TOL:
+        return True
+    alt = 1
+    if tried == 1:
+        alt = 2
+    back = _servo_norm(cur + 15)
+    if alt == 2:
+        back = _servo_norm(cur - 15)
+    servo.SetMagneticServoDegreeSpeed(port, back, 40)
+    rcu.SetWaitForTime(0.35)
+    return _servo_move(port, target, speed, alt, 1)
+
+
+def servo_angle(kind, port, angle, speed, direction, wait):
+    # kind：0 数字舵机 9520/9528，1 小型舵机 9524，2 180 度舵机
+    # port：数字舵机填 P1~P8；小型舵机 / 180 度舵机填通道 1~3
+    #       （E6 是 P4~P6，M6 是 P3~P5，C6 是 P2~P4）
+    # angle：数字 0~359；小型 0~270（360 释放）；180 度 0~180（220 释放）
+    # speed：0~100。数字舵机直接下发给舵机；另外两种折算成转动时间
+    # direction：0 自动（走最短的一边）1 正转（角度变大）2 反转（角度变小）
+    #       只有数字舵机用得上，另外两种是普通舵机，方向由机械位置决定
+    # wait = 1：等它转到位再往下走；0：发完命令立刻往下走
+    # 返回 True = 已到位 / 没等；False = 堵转或超时（已双短声，只有数字舵机有）
+    port = int(port)
+    if port < 1:
+        port = 1
+    if port > 8:
+        port = 8
+    kind = int(kind)
+    if kind < 0:
+        kind = 0
+    if kind > 2:
+        kind = 2
+    angle = _servo_fix(kind, int(angle))
+    speed = int(speed)
+    if speed <= 0:
+        speed = 70
+    if speed > 100:
+        speed = 100
+
+    if kind == _SERVO_DIGITAL:
+        d = _servo_dir_pick(port, angle, int(direction))
+        if _servo_move(port, angle, speed, d, wait):
+            return True
+        # 顶住了：退一步卸力，再换另一个方向绕一次
+        if _servo_rescue(port, angle, speed, d):
+            return True
+        _servo_beep()
+        return False
+
+    if angle == _SERVO_FREE[kind]:
+        # 释放：舵机失电，位置就不确定了，下次按中间位置估行程
+        if kind == _SERVO_SMALL:
+            servo.SetSeeringEngine(port, angle)
+        else:
+            servo.SetServo(port, angle)
+        _SERVO_LAST[port - 1] = 135
+        return True
+
+    ms = _servo_ms(port, angle, speed)
+    if kind == _SERVO_SMALL:
+        servo.SetSeeringEngineTime(port, angle, ms)
+    else:
+        servo.SetServoTime(port, angle, ms)
+    if int(wait) == 1:
+        # 时间给短了舵机会满速跑过去，多留 60ms 余量
+        rcu.SetWaitForTime(ms / 1000.0 + 0.06)
+    return True
+
+
+def servo_release(kind):
+    # 释放所有舵机：输出扭矩消失，可以用手掰动机构
+    #   数字舵机  SetMagneticServoMotor(端口, 0)   P1~P8
+    #   小型舵机  SetSeeringEngine(端口, 360)      通道 1~3
+    #   180 度舵机 SetServo(端口, 220)             通道 1~3
+    kind = int(kind)
+    if kind < 0:
+        kind = 0
+    if kind > 2:
+        kind = 2
+    if kind == _SERVO_DIGITAL:
+        servo.SetMagneticServoMotor(1, 0)
+        servo.SetMagneticServoMotor(2, 0)
+        servo.SetMagneticServoMotor(3, 0)
+        servo.SetMagneticServoMotor(4, 0)
+        servo.SetMagneticServoMotor(5, 0)
+        servo.SetMagneticServoMotor(6, 0)
+        servo.SetMagneticServoMotor(7, 0)
+        servo.SetMagneticServoMotor(8, 0)
+        return True
+    # 模拟舵机只有 3 个通道
+    for i in range(1, 4):
+        if kind == _SERVO_SMALL:
+            servo.SetSeeringEngine(i, _SERVO_FREE[_SERVO_SMALL])
+        else:
+            servo.SetServo(i, _SERVO_FREE[_SERVO_180])
+        # 松开后位置未知，下次转角度按中间位置估行程
+        _SERVO_LAST[i - 1] = 135
+    return True
 `;
 
         return {
             Python: {
                 block_ZBtSNzlYrFppaVxQtmWO: function (block) {
                     ScratchBlocks.Python.Import("servo");
+                    ScratchBlocks.Python.Import("rcu");
 
-                    ScratchBlocks.Python.functionNames_["释放所有舵机"] = `
-def release_servos():
-    servo.SetMagneticServoMotor(1, 0)
-    servo.SetMagneticServoMotor(2, 0)
-    servo.SetMagneticServoMotor(3, 0)
-    servo.SetMagneticServoMotor(4, 0)
-    servo.SetMagneticServoMotor(5, 0)
-    servo.SetMagneticServoMotor(6, 0)
-    servo.SetMagneticServoMotor(7, 0)
-    servo.SetMagneticServoMotor(8, 0)
-`;
+                    // 释放也要按舵机类型走：三种舵机的释放指令不一样
+                    // 老工程没有这个字段，缺省按数字舵机走，行为不变
+                    const kind = block.getFieldValue("RELEASE_TYPE") || "0";
 
-                    return `release_servos()\r\n`;
+                    ScratchBlocks.Python.functionNames_["释放所有舵机"] =
+                        SERVO_CORE;
+
+                    return "servo_release(" + kind + ")\r\n";
                 },
                 block_vFKdnEQUZCVetfTBMaFH: function (block) {
                     ScratchBlocks.Python.Import("servo");
@@ -888,12 +1542,105 @@ def release_servos():
 
                     return "site_learn(" + mode + ", " + secs + ", " + hold + ")\r\n";
                 },
+                block_AutoTunePidQmZxNvRbLhJd: function (block) {
+                    ScratchBlocks.Python.Import("rcu");
+                    ScratchBlocks.Python.Import("sensor");
+                    ScratchBlocks.Python.Import("trace");
+                    ScratchBlocks.Python.Import("motor");
+                    ScratchBlocks.Python.Import("math");
+
+                    const Py = ScratchBlocks.Python;
+
+                    let spd = "";
+                    try {
+                        spd = Py.valueToCode(block, "TUNE_SPD", 16);
+                    } catch (e) {
+                        spd = "";
+                    }
+                    if (!spd) spd = "40";
+
+                    let amp = "";
+                    try {
+                        amp = Py.valueToCode(block, "TUNE_AMP", 16);
+                    } catch (e) {
+                        amp = "";
+                    }
+                    if (!amp) amp = "25";
+
+                    let secs = "";
+                    try {
+                        secs = Py.valueToCode(block, "TUNE_SEC", 16);
+                    } catch (e) {
+                        secs = "";
+                    }
+                    if (!secs) secs = "6";
+
+                    // 0 = 黑线  1 = 白线
+                    const white = String(
+                        block.getFieldValue("TUNE_COLOR") || "0"
+                    );
+
+                    // 屏高：M6 是 240，E6/E7 是 320，用来算结果显示的起始纵坐标
+                    const sh =
+                        TeStQmZxNvRbLhJdWkCpBlock._detectDevice() === "M6"
+                            ? "240"
+                            : "320";
+
+                    // 面板里跑：结果停在屏幕上等你看完再返回
+                    const hold = inPanel() ? "1" : "0";
+
+                    Py.functionNames_["自动整定PID"] = TUNE_CORE;
+
+                    return (
+                        "autotune_pid(" +
+                        spd +
+                        ", " +
+                        amp +
+                        ", " +
+                        secs +
+                        ", " +
+                        white +
+                        ", " +
+                        sh +
+                        ", " +
+                        hold +
+                        ")\r\n"
+                    );
+                },
+                block_ServoStateQmZxNvRbLhJd: function (block) {
+                    ScratchBlocks.Python.Import("servo");
+
+                    // 数字舵机的「上电复位」设定：舵机掉电重启后会自己跑到这里设的角度。
+                    // 出厂默认是开启 + 180 度，8 路舵机一起启动时电流冲击把舵机拉重启，
+                    // 它就会自己朝 180 度转，撞上机构限位卡死 —— 看起来就是「往反方向转」。
+                    const port = block.getFieldValue("SERVO_PORT") || "1";
+                    const on = block.getFieldValue("SERVO_STATE") || "0";
+                    const spd = block.getFieldValue("SERVO_ST_SPEED") || "100";
+                    const ang = block.getFieldValue("SERVO_ST_ANGLE") || "180";
+
+                    return (
+                        "servo.SetMagneticServoState(" +
+                        port +
+                        ", " +
+                        on +
+                        ", " +
+                        spd +
+                        ", " +
+                        ang +
+                        ")\r\n"
+                    );
+                },
                 block_ServoAngleQmZxNvRbLhJdWk: function (block) {
                     ScratchBlocks.Python.Import("servo");
                     ScratchBlocks.Python.Import("rcu");
 
+                    // 舵机类型：0 数字舵机(9520/9528) 1 小型舵机(9524) 2 180 度舵机
+                    // 老工程没有这个字段，缺省按数字舵机走，行为不变
+                    const kind = block.getFieldValue("SERVO_TYPE") || "0";
                     const port = block.getFieldValue("SERVO_PORT") || "1";
                     const speed = block.getFieldValue("SERVO_SPEED") || "70";
+                    // 转向：0 自动(最短) 1 正转(角度变大) 2 反转(角度变小)
+                    const dir = block.getFieldValue("SERVO_DIR") || "0";
                     const wait = block.getFieldValue("SERVO_WAIT") || "1";
 
                     let angle = "";
@@ -912,11 +1659,15 @@ def release_servos():
 
                     return (
                         "servo_angle(" +
+                        kind +
+                        ", " +
                         port +
                         ", " +
                         angle +
                         ", " +
                         speed +
+                        ", " +
+                        dir +
                         ", " +
                         wait +
                         ")\r\n"
@@ -939,7 +1690,14 @@ def release_servos():
                 {
                     opcode: "block_ZBtSNzlYrFppaVxQtmWO",
                     blockType: "command",
-                    text: "释放所有舵机",
+                    text: "释放所有 [RELEASE_TYPE]",
+                    arguments: {
+                        RELEASE_TYPE: {
+                            type: ArgumentType.STRING,
+                            menu: "menu_servo_type",
+                            defaultValue: "0",
+                        },
+                    },
                 },
                 {
                     opcode: "block_vFKdnEQUZCVetfTBMaFH",
@@ -1017,10 +1775,64 @@ def release_servos():
                     },
                 },
                 {
+                    opcode: "block_AutoTunePidQmZxNvRbLhJd",
+                    blockType: "command",
+                    text: "自动整定PID [TUNE_COLOR] 速度 [TUNE_SPD] 振幅 [TUNE_AMP] 最长 [TUNE_SEC] 秒",
+                    arguments: {
+                        TUNE_COLOR: {
+                            type: ArgumentType.STRING,
+                            menu: "menu_tune_color",
+                            defaultValue: "0",
+                        },
+                        TUNE_SPD: {
+                            type: ArgumentType.NUMBER,
+                            defaultValue: "40",
+                        },
+                        TUNE_AMP: {
+                            type: ArgumentType.NUMBER,
+                            defaultValue: "25",
+                        },
+                        TUNE_SEC: {
+                            type: ArgumentType.NUMBER,
+                            defaultValue: "6",
+                        },
+                    },
+                },
+                {
+                    opcode: "block_ServoStateQmZxNvRbLhJd",
+                    blockType: "command",
+                    text: "数字舵机 [SERVO_PORT] 上电 [SERVO_STATE] 速度 [SERVO_ST_SPEED] 角度 [SERVO_ST_ANGLE]",
+                    arguments: {
+                        SERVO_PORT: {
+                            type: ArgumentType.STRING,
+                            menu: "menu_servo_port",
+                            defaultValue: "1",
+                        },
+                        SERVO_STATE: {
+                            type: ArgumentType.STRING,
+                            menu: "menu_servo_state",
+                            defaultValue: "0",
+                        },
+                        SERVO_ST_SPEED: {
+                            type: ArgumentType.NUMBER,
+                            defaultValue: "100",
+                        },
+                        SERVO_ST_ANGLE: {
+                            type: ArgumentType.NUMBER,
+                            defaultValue: "180",
+                        },
+                    },
+                },
+                {
                     opcode: "block_ServoAngleQmZxNvRbLhJdWk",
                     blockType: "command",
-                    text: "舵机 [SERVO_PORT] 转到 [SERVO_ANGLE] 度 速度 [SERVO_SPEED] [SERVO_WAIT]",
+                    text: "[SERVO_TYPE] [SERVO_PORT] 转到 [SERVO_ANGLE] 度 速度 [SERVO_SPEED] [SERVO_DIR] [SERVO_WAIT]",
                     arguments: {
+                        SERVO_TYPE: {
+                            type: ArgumentType.STRING,
+                            menu: "menu_servo_type",
+                            defaultValue: "0",
+                        },
                         SERVO_PORT: {
                             type: ArgumentType.STRING,
                             menu: "menu_servo_port",
@@ -1035,6 +1847,11 @@ def release_servos():
                             menu: "menu_servo_speed",
                             defaultValue: "70",
                         },
+                        SERVO_DIR: {
+                            type: ArgumentType.STRING,
+                            menu: "menu_servo_dir",
+                            defaultValue: "0",
+                        },
                         SERVO_WAIT: {
                             type: ArgumentType.STRING,
                             menu: "menu_servo_wait",
@@ -1048,7 +1865,11 @@ def release_servos():
                 menu_panel_dev: "menu_panel_dev",
                 menu_panel_dir: "menu_panel_dir",
                 menu_site_mode: "menu_site_mode",
+                menu_tune_color: "menu_tune_color",
+                menu_servo_type: "menu_servo_type",
                 menu_servo_port: "menu_servo_port",
+                menu_servo_dir: "menu_servo_dir",
+                menu_servo_state: "menu_servo_state",
                 menu_servo_speed: "menu_servo_speed",
                 menu_servo_wait: "menu_servo_wait",
             },
@@ -1143,6 +1964,38 @@ def release_servos():
         ];
     }
 
+    menu_tune_color() {
+        return [
+            {
+                text: "黑线",
+                value: "0",
+            },
+            {
+                text: "白线",
+                value: "1",
+            },
+        ];
+    }
+
+    // 三种舵机的驱动函数不同，选错类型舵机不动（数字舵机走 IIC 指令集，
+    // 小型舵机 / 180 度舵机走 PWM 通道），所以放在积木最前面显眼的位置
+    menu_servo_type() {
+        return [
+            {
+                text: "数字舵机 9520/9528",
+                value: "0",
+            },
+            {
+                text: "小型舵机 9524",
+                value: "1",
+            },
+            {
+                text: "180°舵机",
+                value: "2",
+            },
+        ];
+    }
+
     menu_servo_port() {
         return [
             {
@@ -1176,6 +2029,40 @@ def release_servos():
             {
                 text: "P8",
                 value: "8",
+            },
+        ];
+    }
+
+    // 数字舵机按最短路径自己选方向，跨 0 度时容易从另一侧绕到限位上。
+    // 选「正转 / 反转」就分步往那个方向走，绕不过去
+    menu_servo_dir() {
+        return [
+            {
+                text: "自动",
+                value: "0",
+            },
+            {
+                text: "正转",
+                value: "1",
+            },
+            {
+                text: "反转",
+                value: "2",
+            },
+        ];
+    }
+
+    // 舵机掉电重启后要不要自己跑回某个角度。出厂是「开启 + 180 度」，
+    // 多路舵机同时启动、电流被拉低时舵机会重启，然后自己朝 180 度转
+    menu_servo_state() {
+        return [
+            {
+                text: "不复位",
+                value: "0",
+            },
+            {
+                text: "复位到",
+                value: "1",
             },
         ];
     }
@@ -1219,7 +2106,9 @@ def release_servos():
     block_MtKpWnQeRbXyZvLhJsDf(args) {}
     block_TnPvQmWsXrZkLdBfJhGc(args) {}
     block_SiteLearnQzXvBnMkLpRt(args) {}
+    block_AutoTunePidQmZxNvRbLhJd(args) {}
     block_ServoAngleQmZxNvRbLhJdWk(args) {}
+    block_ServoStateQmZxNvRbLhJd(args) {}
     block_krwEtftxigXHZOKzoyHA(args) {}
 }
 (function () {

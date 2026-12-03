@@ -19,7 +19,7 @@
 | 文件 | 作用 |
 | --- | --- |
 | `config.json` | 扩展元信息：ID、名称、支持设备、图标路径 |
-| `index.js` | 扩展主体。8 个积木的定义 + 生成器 + 整段 Python 底层 |
+| `index.js` | 扩展主体。10 个积木的定义 + 生成器 + 整段 Python 底层 |
 | `img/blockIcon/PID.svg` | 积木面板图标 |
 | `img/menuIcon/PID.svg` | 菜单栏图标 |
 | `PIDXunXian0001E6E7M6.png` | 扩展封面图 |

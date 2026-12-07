@@ -47,7 +47,7 @@ class TeStQmZxNvRbLhJdWkCpBlock {
         /**
          * 面板生成期状态。
          * > 0 表示当前正在生成「任务面板」里某个任务的积木体。
-         * 此时显示类积木（显示舵机角度 / 显示马达编码值）会改成生成
+         * 此时显示类积木（显示角度 / 显示马达编码值）会改成生成
          * 「每帧刷新」形式的函数并注册给面板，而不是自己开一个 while True，
          * 否则任务永远不会返回，面板的触摸轮询会被卡死，而且两边画面互相覆盖。
          */
@@ -55,38 +55,33 @@ class TeStQmZxNvRbLhJdWkCpBlock {
         const inPanel = () => panelDepth > 0;
 
         /**
-         * 场地学习底层。流程和用词对齐「设置程序」里的场地学习：
-         *   扫描场地 -> 结果检测 -> 光电健康参考指数
+         * 场地学习底层 —— 一屏两个按钮，按控制器 E007 自动切换。
          *
-         * 手动跑一次，学完给一个 0~100 的健康指数：
-         *   指数 >= _SITE_PASS_SCORE(60) -> 阈值写进控制器，显示「设置成功」+ 两声提示音
-         *   指数 <  60                  -> 不写阈值，显示「请重新学习」+ 三声提示音
-         * 阈值由控制器自己保存，重跑程序仍然有效，所以确认成功后把积木删掉即可。
+         *    E007 = 7  循迹卡 BE-1149
+         *        按钮① 扫描 CH3 4 5      中间三路，巡线误差来源
+         *        按钮② 扫描 CH1 2 6 7    外侧四路，只做路口判断
+         *    E007 = 其它（4 光电 P1~P4）
+         *        按钮① 扫描 P2 P3        巡线误差来源，两路必须同款
+         *        按钮② 扫描 P1 P4        外侧两路，只做路口判断
          *
-         * 4 光电（默认 P1~P4）：
-         *   反复采样 sensor.GetLightSensor(p)（0~4095，越白数值越大），
-         *   每一路都保留完整样本，扫完再统一算（见 _site_calc）：
-         *     lo / hi = 样本的 P10 / P90 —— 截掉两端各 10% 的异常值，
-         *               比 min/max 抗噪（一个反光点不会把阈值带偏）
-         *     阈值     = 1D k-means(k=2) 迭代 5 次，收敛到「黑样本均值」和
-         *               「白样本均值」的中点；黑白分布不对称时比简单中点更准
-         *     样本黑白两侧占比都要 >= 15%，否则判这一路「样本不足」
-         *   健康指数 = 四路里最小的（hi - lo） * 100 / _SITE_FULL_SPAN，上限 100。
-         *   成功时阈值写回 sensor.SetLightSensorThreshold(p, 阈值)。
-         *   之后 sensor.GetLightSensorData(p) 就能直接用：
-         *       1 = 光值低于阈值（压黑线）   0 = 高于阈值（白）
+         * 点按钮只扫这一组，另一组数据原样保留；结果页点屏幕回菜单，左键退出。
+         * 一次扫全部会被最弱的那一路把结果拉下来，混用两款光电时怎么学都失败，
+         * 所以这里强制分组 —— 两组各自判断行不行，互不覆盖。
          *
-         *   「让车记住」：成功时再把每路的黑白差写进 E001~E004（P1~P4），
-         *   断电不丢。读的一方用「中点 ± 黑白差/2」还原压线 / 底色两个光值，
-         *   所以 PID巡线 这类扩展重跑程序时不用再教一遍。
-         *   只动 E001~E004（用户自由存放区），E025 之后是加密学习值，绝不能写。
+         * 采样（4 光电与循迹卡共用 _site_calc）：
+         *   反复读 0~4095 的模拟值（越白越大），每一路保留完整样本，扫完统一算：
+         *     lo / hi = 样本的 P10 / P90 —— 截掉两端各 10% 的异常值，比 min/max 抗噪
+         *     阈值     = 1D k-means(k=2) 迭代到「黑样本均值」和「白样本均值」的中点
+         *     黑白两侧占比都要 >= 15%，否则判这一路「没扫到线」
          *
-         * 循迹卡（BE-1149，默认插 P1）：
-         *   先调卡片自带的自动扫描 trace.SetTraceV2I2Threshold(端口, 秒)
-         *   （官方做法，固件兼容性最好）；再自己采 2 秒相对值，用同一套算法
-         *   算阈值，用 trace.SetTraceV2Threshold(端口, 通道, 阈值) 写回去
-         *   （0~255，和命令 1~7 的相对值同量纲）。写不进去也不影响——
-         *   卡片自己扫的那一套还在。
+         * 写到哪里（断电不丢，重跑程序不用再学）：
+         *   4 光电：阈值 -> sensor.SetLightSensorThreshold(p, 阈值)
+         *           黑白差 -> E011~E014（P1~P4 各一个地址）
+         *           读的一方用「中点 ± 黑白差/2」还原压线值和底色值
+         *   循迹卡：阈值 -> trace.SetTraceV2Threshold(端口, 通道, 阈值)（0~255）
+         *
+         * 只动 E011~E014（用户自由存放区），E025 之后是加密学习值，绝不能写。
+         * ★ E004 已让给「轮胎类型」（1 小轮胎 / 2 大轮胎），黑白差从 E001 搬到 E011。
          */
         /**
          * 屏幕排版工具（所有「显示数据」积木共用）。
@@ -167,6 +162,64 @@ def _ui_f1(v):
     return s + str(n // 10) + "." + str(n % 10)
 
 
+def _ui_s1(v):
+    # 带符号的 1 位小数，右对齐到 7 个字符：+12.3 / -12.3
+    #   补空格是为了「+9.9」和「-123.4」位数不同时数字不会左右跳
+    if v >= 0.0:
+        return _ui_rpad("+" + _ui_f1(v), 7)
+    return _ui_rpad(_ui_f1(v), 7)
+
+
+# ------- 车体转角（按编码值算，和 PID巡线 的「转角度」积木同一套几何） -------
+#   角度 = 两轮走过的弧长差 / 轮距，而弧长 = 编码值 / 每圈编码 × 轮周长
+#   化简后：角度(度) = (左轮 - 右轮) × 轮径 × 180 / (每圈编码 × 轮距)
+#   正数 = 右转（顺时针），和「转角度」积木同号
+_UI_WHEEL_D_TAB = [6.5, 7.0]   # 只作兜底：E017 / E004 都读不到时才用（下标 0 小 / 1 大）
+_UI_WHEEL_D = 6.5      # 轮径 cm，E017 和 E004 都没填时用这个
+_UI_WHEEL_B = 12.0     # 轮距 cm，E016 没写时用这个
+_UI_CPR_TAB = [360, 2048, 360]   # 每圈编码值：白红 BE-3582 / 灰红 BE-9523 / 小型 BE-3579
+
+
+def _ui_geo():
+    # 轮径：优先读 E017（「初始化」积木写进去的轮径 ×10，单位 0.1cm）——
+    #       换非标轮胎只改控制器一个地址，这里和 PID巡线 自动一致，不用两边各填一遍。
+    #       E017 没写（老版本扩展 / 没跑过初始化）-> 退回 E004 轮胎类型查表。
+    # 轮距：读 E016（同上，单位 0.1cm）。
+    # 都读不到就用上面的默认值，保证不会除零。
+    d = _UI_WHEEL_D
+    b = _UI_WHEEL_B
+    v = rcu.GetData(17)         # E017：轮径 × 10
+    if 30 <= v <= 200:          # 3.0 ~ 20.0 cm 才算合理，防脏数据
+        d = v / 10.0
+    else:
+        t = rcu.GetData(4)      # E004：轮胎类型（E017 没填时的兜底）
+        if t == 2:
+            d = _UI_WHEEL_D_TAB[1]
+        elif t == 1:
+            d = _UI_WHEEL_D_TAB[0]
+    v = rcu.GetData(16)         # E016：轮距 × 10
+    if 50 <= v <= 500:          # 5.0 ~ 50.0 cm 才算合理，防脏数据
+        b = v / 10.0
+    if d <= 0.1:
+        d = _UI_WHEEL_D
+    if b <= 0.1:
+        b = _UI_WHEEL_B
+    return d, b
+
+
+def _ui_body_deg():
+    # 车体累计转角（度）：从上电 / 左键清零之后算起
+    d, b = _ui_geo()
+    mi = 0
+    m = rcu.GetData(5)          # E005：1 白红 / 2 灰红 / 3 小型
+    if m == 2:
+        mi = 1
+    elif m == 3:
+        mi = 2
+    cpr = _UI_CPR_TAB[mi]
+    return (motor.GetMotorCode(1) - motor.GetMotorCode(2)) * d * 180.0 / (cpr * b)
+
+
 def _ui_head(title):
     # 标题栏：清屏 -> 标题 -> 分隔线
     rcu.SetLCDClear(0x0000)
@@ -198,65 +251,89 @@ def _ui_bar(y, pct, sh):
     if fw > w:
         fw = w
     rcu.SetLCDRectangle2(x, y, fw, 10, 1, _UI_C_TITLE)
+
+
+def _ui_w(s):
+    # 字符串在屏上占多少像素：ASCII 8px，中文 16px（和字库一致）
+    #   用来做居中 / 判断一行放不放得下，别再靠肉眼数格子
+    w = 0
+    for ch in str(s):
+        if ord(ch) > 127:
+            w = w + 16
+        else:
+            w = w + 8
+    return w
+
+
+def _ui_btn(x, y, w, h, c):
+    # 按钮：先填一层暗底（看起来像实体键），再描一圈亮边
+    rcu.SetLCDRectangle2(x, y, w, h, 1, 0x18C3)
+    rcu.SetLCDRectangle2(x, y, w, h, 0, c)
+    rcu.SetLCDRectangle2(x + 1, y + 1, w - 2, h - 2, 0, c)
+
+
+def _ui_ctext(x, y, w, s, c):
+    # 在 [x, x+w) 这一段里水平居中写一行
+    xx = x + (w - _ui_w(s)) // 2
+    if xx < x:
+        xx = x
+    rcu.SetDisplayStringXY(xx, y, s, c, 0x0000, 0)
 `;
 
         const SITE_CORE = `
 # ============================================================
 #  场地学习  —— 由「数据测试」扩展自动生成
 #
-#  流程和用词对齐「设置程序」里的场地学习：
-#      扫描场地  ->  结果检测  ->  光电健康参考指数
+#  积木只有一句「场地学习 每组扫描 [N] 秒」，进去以后是一屏两个按钮，
+#  按控制器 E007 自动切换（不用在积木里选模式）：
 #
-#  手动跑一次就行：学完给一个 0~100 的健康指数，
-#      指数 >= _SITE_PASS_SCORE  -> 阈值写入控制器，显示「设置成功」+ 两声提示音
-#      指数 <  _SITE_PASS_SCORE  -> 不写阈值，显示「请重新学习」+ 三声提示音
-#  确认「设置成功」之后，这个积木就可以从程序里删掉了
-#  （阈值存在控制器里，重跑程序仍然有效，不需要每次重学）。
+#      E007 = 7  循迹卡 BE-1149
+#          按钮① 扫描 CH3 4 5      中间三路，巡线误差来源
+#          按钮② 扫描 CH1 2 6 7    外侧四路，只做路口判断
 #
-#  4 光电（默认 P1~P4）：
-#      在黑白线之间来回移动，每一路都保留完整样本，扫完统一算：
-#          lo / hi = P10 / P90   （截掉两端各 10% 的异常值，比 min/max 抗噪）
-#          阈值     = 1D k-means(k=2) 迭代收敛到两类均值的中点
-#      黑白差越大说明对比越明显。指数取四路里最差那一路：
-#          健康指数 = 最小黑白差 * 100 / _SITE_FULL_SPAN   （上限 100）
-#      成功时阈值写回控制器：
-#          sensor.SetLightSensorThreshold(端口, 阈值)
-#      之后 sensor.GetLightSensorData(端口) 可以直接用：
-#          1 = 光值低于阈值（压黑线）     0 = 高于阈值（白）
+#      E007 = 其它（4 光电 P1~P4）
+#          按钮① 扫描 P2 P3        巡线误差来源，两路必须同款
+#          按钮② 扫描 P1 P4        外侧两路，只做路口判断
 #
-#      同时把每路的黑白差写进控制器 E001~E004（P1~P4 各一个地址），
-#      这样「PID巡线」扩展开机就能读回来还原示教值，不用每次重跑都重学：
-#          中点 = sensor.GetLightSensorThreshold(端口)
-#          黑白差 = rcu.GetData(E001 + 端口 - 1)
-#          压线光值 / 底色光值 = 中点 ∓ 黑白差/2
-#      E001~E007 是官方的「用户自由存放数据区」，明文、断电不丢；
-#      E025 之后是加密的学习值，写了会让官方程序算错，所以只动 E001~E004。
-#      评分不合格时不写（保持上一次的好数据），屏幕会提示「没记住」。
+#  为什么一定要分两组扫：
+#    P2/P3（CH3/4/5）是误差来源，两路灵敏度必须一致。混用两款光电时弱的那一路
+#    动态范围被压窄，误差被强的一路单向主导，车就一直朝一边转（这就是「扫不到线」）。
+#    外侧两路只走二值 + 各自阈值，灵敏度不同完全没影响。
+#    一次扫全部会被最弱的那一路把结果拉下来，混用怎么学都「不合格」；
+#    分组后各管各的，互不覆盖，两组都能单独判断行不行。
 #
-#  循迹卡（BE-1149，默认插在 P1）：
-#      先调卡片自带的自动扫描：trace.SetTraceV2I2Threshold(端口, 秒数)
-#      （官方做法，固件兼容性最好）；再自己采 2 秒相对值，用同一套
-#      分位数 + 迭代均值算阈值，用 trace.SetTraceV2Threshold(端口, 通道, 阈值)
-#      写回去（0~255，与命令 1~7 的相对值同量纲）。
-#      写不进去也不影响——卡片自己扫的那一套还在。
-#      阈值仍可用命令 11~17 读回显示。
+#  操作：点按钮 -> 只扫这一组（另一组数据原样保留）-> 结果页
+#        点屏幕回菜单继续扫另一组，按左键退出（数据已经存好，退出不影响）
+#
+#  采样算法（4 光电和循迹卡共用 _site_calc）：
+#      lo / hi = P10 / P90      截掉两端各 10% 的异常样本，比 min/max 抗噪
+#      阈值     = 1D k-means(k=2) 迭代到两类样本均值的中点
+#      黑白两侧样本都占 15% 以上才算「扫到了」，否则判失败
+#
+#  写到哪里（断电不丢，重跑程序不用再学）：
+#      4 光电：阈值   -> sensor.SetLightSensorThreshold(端口, 阈值)
+#              黑白差 -> E011~E014（P1~P4 各一个地址）
+#              读的一方用「中点 ± 黑白差/2」还原压线值和底色值
+#      循迹卡：阈值   -> trace.SetTraceV2Threshold(端口, 通道, 阈值)（0~255）
+#
+#  E001~E007 是官方的「用户自由存放数据区」，明文、可读可写；
+#  E025 之后是加密的学习值，写了会让官方程序算错，所以只动 E011~E014。
+#  ★ E004 现在是「轮胎类型」（1 小轮胎 / 2 大轮胎），所以黑白差从 E001 挪到 E011。
 # ============================================================
 
-_SITE_FULL_SPAN = 2000      # 4 光电：黑白差达到这个值就是满分
-_SITE_FULL_TRACE = 150      # 循迹卡：相对值差达到这个值就是满分
-_SITE_PASS_SCORE = 60       # 健康指数 >= 这个值算「设置成功」，否则提示重新学习
+_SITE_MIN_SPAN = 200        # 4 光电：单路黑白差小于这个 -> 这一路算没扫到（混用弱路常在这附近）
+_SITE_TRACE_MIN = 40        # 循迹卡：单通道黑白差（相对值 0~255）小于这个算没扫到
+_SITE_SPAN_REL = 45         # 4 光电：P2/P3 黑白差差太多（小的不到大的 45%）-> 判「混用不同款」
 _SITE_TRACE_PORT = 1        # 循迹卡插在哪个端口（P1~P8）
-_SITE_SCORE = 0             # 最近一次的评分
 
-# ---- 「让车记住」：学完把黑白差写进控制器的用户自由存放区 ----
+# ---- 「让车记住」：扫完把黑白差写进控制器的用户自由存放区 ----
 #   E001~E007 是官方的「用户自由存放数据区」，明文、可读可写、断电不丢；
 #   E025 之后的学习值是加密的（芯片 ID 异或），写了官方程序反而会算错，绝对不要碰。
-#   这里只占 E001~E004（对应 P1~P4），每路存一个「黑白差」：
+#   这里只占 E011~E014（对应 P1~P4），每路存一个「黑白差」：
 #       中点（压线+底色)/2 已经由 sensor.SetLightSensorThreshold 存好了，
 #       两个数合起来就能还原「压线光值」和「底色光值」，4 个地址刚好够 4 路。
 #       存的是绝对值，黑白方向由读的一方按自己的「巡线颜色」判断。
-_SITE_SAVE_SPAN = 1         # 1 = 学完自动记住；0 = 只写阈值不记（不改 E 区）
-_SITE_SPAN_BASE = 1         # 起始地址：P1~P4 -> E001~E004
+_SITE_SPAN_BASE = 11        # 起始地址：P1~P4 -> E011~E014（E004 让给轮胎类型了）
 _SITE_SPAN_MAX = 4095       # 12 位 ADC 满量程（0~4095），超出按满量程存
 
 
@@ -267,16 +344,6 @@ def _site_mode(mode):
     if mode == 7:
         return 7
     return 4
-
-
-def _site_score(span, full):
-    # 黑白差换算成 0~100 的评分，越大说明黑白对比越明显
-    s = span * 100 // full
-    if s > 100:
-        s = 100
-    if s < 0:
-        s = 0
-    return s
 
 
 def _site_pct(ss, p):
@@ -339,22 +406,6 @@ def _site_calc(ss):
     return lo, hi, thr, ok
 
 
-def _site_save_span(lo, hi):
-    # 把每路的黑白差写进控制器 E001~E004（P1~P4 各一个地址），断电不丢。
-    # 只存黑白差、不存中点：中点已经由 sensor.SetLightSensorThreshold 存进控制器了，
-    # 读的一方用「中点 ± 黑白差/2」就能还原压线光值和底色光值，4 个地址够 4 路。
-    # 只写自己这 4 个地址，不碰官方参数区（E025 之后是加密的）。
-    if _SITE_SAVE_SPAN != 1:
-        return
-    for i in range(4):
-        span = hi[i] - lo[i]
-        if span < 0:
-            span = -span
-        if span > _SITE_SPAN_MAX:
-            span = _SITE_SPAN_MAX
-        rcu.SetData(_SITE_SPAN_BASE + i, span)
-
-
 def _site_beep(n):
     # 提示音：成功两声、失败三声（跟设置程序的「do re mi」/「滴滴滴」是一个意思）
     for i in range(n):
@@ -364,174 +415,8 @@ def _site_beep(n):
         rcu.SetWaitForTime(0.12)
 
 
-def _site_show_4(lo, hi, thr, okc, span, sh):
-    # 结果页：健康指数 + 四路「高/低 (阈值)」+ 最小黑白差
-    ok = 0
-    if _SITE_SCORE >= _SITE_PASS_SCORE:
-        ok = 1
-    _ui_head("场地学习 · 4 光电")
-    if ok == 1:
-        rcu.SetDisplayStringXY(8, 34, _ui_pad("健康指数 " + str(_SITE_SCORE) + "  设置成功", 20), _UI_C_OK, 0x0000, 0)
-        _site_beep(2)
-    else:
-        rcu.SetDisplayStringXY(8, 34, _ui_pad("健康指数 " + str(_SITE_SCORE) + "  请重新学习", 20), _UI_C_BAD, 0x0000, 0)
-        _site_beep(3)
-    _ui_rule(58)
-    if sh < 280:
-        # M6 只有 240 高：底栏线在 210，四行 + 两行说明必须压在 210 以内
-        top = 60
-        h = 28
-        y_span = 172
-        y_mem = 192
-    else:
-        top = 68
-        h = 44
-        y_span = 226
-        y_mem = 250
-    for i in range(4):
-        if ok == 1 and okc[i] == 1:
-            # 只有评分合格才写阈值：宁可保持上一次的好参数，也不写进一组烂的
-            sensor.SetLightSensorThreshold(i + 1, thr[i])
-        if okc[i] == 0:
-            line = "P" + str(i + 1) + "  没扫到线"
-            c = _UI_C_BAD
-        else:
-            line = "P" + str(i + 1) + "  " + str(hi[i]) + "/" + str(lo[i]) + "  (" + str(thr[i]) + ")"
-            c = _UI_C_TXT
-            if _site_score(hi[i] - lo[i], _SITE_FULL_SPAN) < _SITE_PASS_SCORE:
-                c = _UI_C_BAD
-        rcu.SetDisplayStringXY(8, top + i * h, _ui_pad(line, 24), c, 0x0000, 0)
-    rcu.SetDisplayStringXY(8, y_span, "最小黑白差 " + str(span), _UI_C_DIM, 0x0000, 0)
-    if ok == 1:
-        # 评分合格才记：学废了宁可保持上一次的好数据，也不写一组烂的把车带坏
-        _site_save_span(lo, hi)
-        rcu.SetDisplayStringXY(8, y_mem, "已记住 重跑不用再学", _UI_C_OK, 0x0000, 0)
-    else:
-        rcu.SetDisplayStringXY(8, y_mem, "没记住 仍是上一次的数据", _UI_C_DIM, 0x0000, 0)
-
-
-def _site_learn_4(seconds, sh):
-    global _SITE_SCORE
-    _ui_head("场地学习 · 4 光电")
-    rcu.SetDisplayStringXY(8, 34, "慢速来回走 至少 3 个来回", _UI_C_HI, 0x0000, 0)
-    top = 58
-    h = 44
-    if sh < 280:
-        h = 30
-    # 每一路都留完整样本，扫完统一算分位数；比边采边记极值抗噪得多
-    buf = [[], [], [], []]
-    n = int(seconds * 20)
-    if n < 1:
-        n = 1
-    for k in range(n):
-        for i in range(4):
-            v = sensor.GetLightSensor(i + 1)
-            buf[i].append(v)
-            rcu.SetDisplayStringXY(8, top + i * h, "P" + str(i + 1) + _ui_i(v, 8), _UI_C_TXT, 0x0000, 0)
-        if sh >= 280:
-            rcu.SetDisplayStringXY(8, sh - 64, "剩余 " + _ui_f1((n - k) / 20.0) + " 秒", _UI_C_DIM, 0x0000, 0)
-            _ui_bar(sh - 44, (k + 1) * 100 // n, sh)
-        rcu.SetWaitForTime(0.05)
-    lo = [0, 0, 0, 0]
-    hi = [0, 0, 0, 0]
-    thr = [0, 0, 0, 0]
-    okc = [0, 0, 0, 0]
-    for i in range(4):
-        buf[i].sort()
-        lo[i], hi[i], thr[i], okc[i] = _site_calc(buf[i])
-    # 某一侧样本不足就当这路没扫到线：黑白差记 0，直接把总分拉下来
-    spans = [0, 0, 0, 0]
-    for i in range(4):
-        if okc[i] == 1:
-            spans[i] = hi[i] - lo[i]
-    span = spans[0]
-    for i in range(1, 4):
-        if spans[i] < span:
-            span = spans[i]
-    _SITE_SCORE = _site_score(span, _SITE_FULL_SPAN)
-    _site_show_4(lo, hi, thr, okc, span, sh)
-
-
-def _site_learn_trace(seconds, sh):
-    global _SITE_SCORE
-    _ui_head("场地学习 · 循迹卡")
-    rcu.SetDisplayStringXY(8, 34, "慢速来回走 至少 3 个来回", _UI_C_HI, 0x0000, 0)
-    # 7 行比 4 路密：M6（240 高）再压一档，别顶到底栏
-    if sh < 280:
-        top = 52
-        h = 21
-    else:
-        top = 56
-        h = 28
-    sec = int(seconds)
-    if sec < 1:
-        sec = 1
-    # 先让卡片自己扫一遍（官方做法，固件兼容性最好），
-    # 再自己采 2 秒相对值，用同一套分位数 + 迭代均值算出更准的阈值写回去。
-    # 万一固件不支持写阈值，卡片自己扫的那一套还在，不影响使用。
-    trace.SetTraceV2I2Threshold(_SITE_TRACE_PORT, sec)
-    buf = [[], [], [], [], [], [], []]
-    for k in range(40):
-        for i in range(7):
-            buf[i].append(trace.GetTraceV2I2C(_SITE_TRACE_PORT, i + 1))
-        for i in range(7):
-            rcu.SetDisplayStringXY(8, top + i * h, "CH" + str(i + 1) + _ui_i(buf[i][k], 6), _UI_C_TXT, 0x0000, 0)
-        if sh >= 280:
-            rcu.SetDisplayStringXY(8, sh - 64, "采样 " + str(k + 1) + "/40", _UI_C_DIM, 0x0000, 0)
-            _ui_bar(sh - 44, (k + 1) * 100 // 40, sh)
-        rcu.SetWaitForTime(0.05)
-    lo = [0, 0, 0, 0, 0, 0, 0]
-    hi = [0, 0, 0, 0, 0, 0, 0]
-    thr = [0, 0, 0, 0, 0, 0, 0]
-    okc = [0, 0, 0, 0, 0, 0, 0]
-    for i in range(7):
-        buf[i].sort()
-        lo[i], hi[i], thr[i], okc[i] = _site_calc(buf[i])
-    spans = [0, 0, 0, 0, 0, 0, 0]
-    for i in range(7):
-        if okc[i] == 1:
-            spans[i] = hi[i] - lo[i]
-    span = spans[0]
-    for i in range(1, 7):
-        if spans[i] < span:
-            span = spans[i]
-    _SITE_SCORE = _site_score(span, _SITE_FULL_TRACE)
-
-    # ---- 结果页 ----
-    ok = 0
-    if _SITE_SCORE >= _SITE_PASS_SCORE:
-        ok = 1
-    _ui_head("场地学习 · 循迹卡")
-    if ok == 1:
-        rcu.SetDisplayStringXY(8, 32, _ui_pad("健康指数 " + str(_SITE_SCORE) + "  设置成功", 20), _UI_C_OK, 0x0000, 0)
-        _site_beep(2)
-    else:
-        rcu.SetDisplayStringXY(8, 32, _ui_pad("健康指数 " + str(_SITE_SCORE) + "  请重新学习", 20), _UI_C_BAD, 0x0000, 0)
-        _site_beep(3)
-    rcu.SetDisplayStringXY(8, 56, "最小黑白差 " + str(span), _UI_C_DIM, 0x0000, 0)
-    _ui_rule(80)
-    if sh < 280:
-        top = 82
-        h = 18
-    else:
-        top = 92
-        h = 24
-    for i in range(7):
-        if ok == 1 and okc[i] == 1:
-            # 阈值 0~255，和命令 1~7 的相对值同量纲
-            trace.SetTraceV2Threshold(_SITE_TRACE_PORT, i + 1, thr[i])
-        # 读回卡片里实际生效的阈值（写不进去也能看到原值）
-        t = trace.GetTraceV2I2C(_SITE_TRACE_PORT, 11 + i)
-        c = _UI_C_TXT
-        if okc[i] == 0:
-            c = _UI_C_BAD
-        elif _site_score(spans[i], _SITE_FULL_TRACE) < _SITE_PASS_SCORE:
-            c = _UI_C_BAD
-        rcu.SetDisplayStringXY(8, top + i * h, _ui_pad("CH" + str(i + 1) + _ui_i(t, 6) + "  差" + str(spans[i]), 18), c, 0x0000, 0)
-
-
 def _site_hold():
-    # 面板里跑的时候，结果要停在屏幕上等你看完（点屏幕 / 按左键继续，最多 30 秒）
+    # 结果停在屏幕上等你看完（点屏幕 / 按左键继续，最多 30 秒）
     t = 0
     while t < 600:
         if rcu.GetTouchScreen():
@@ -540,19 +425,440 @@ def _site_hold():
             break
         rcu.SetWaitForTime(0.05)
         t = t + 1
+    # 等手指抬起来再返回：否则回到菜单时这一下按压会被当成「点了按钮」，
+    # 一路连击下去，结果页根本看不清
+    n = 0
+    while rcu.GetTouchScreen() and n < 40:
+        rcu.SetWaitForTime(0.05)
+        n = n + 1
 
 
-def site_learn(mode, seconds, hold, sh):
+
+# ---------------- 分组扫描：P2P3 / P1P4 ----------------
+# 为什么要分组：
+#   4 光电里 P2 / P3 才是巡线误差的来源，这两路必须灵敏度一致（同款），
+#   否则归一化后弱的一路动态范围被压窄，误差会被强的一路单向主导，车一直朝一边转。
+#   P1 / P4 只做路口判断，走的是二值 + 各自阈值，灵敏度不同完全没影响。
+#   一次扫 4 路时会被最弱的那一路把总分拉下来，混用怎么学都「不合格」；
+#   分成两组各管各的，就都能量出「这一组到底行不行」，而且互不覆盖。
+
+def _site_scan_idx(group):
+    # group: 0 = P2/P3（误差来源），1 = P1/P4（路口判断）
+    if group == 1:
+        return [0, 3]
+    return [1, 2]
+
+
+def _site_scan_one(lo, hi, okc):
+    # 单路能不能用：扫到黑白两侧、黑白差够大、两端都在量程内
+    if okc != 1:
+        return 0
+    span = hi - lo
+    if span < _SITE_MIN_SPAN:
+        return 0
+    mid = (lo + hi) // 2
+    half = span // 2
+    if mid - half < 0 or mid + half > 4095:
+        return 0
+    return 1
+
+
+def _site_scan_advice(group, code):
+    # code: 1 = 没压线  2 = 黑白差太小  3 = 两路差太多  0 = 其它
+    if code == 1:
+        if group == 1:
+            return "车往左偏一趟 再往右偏"
+        return "车要压到线 再左右移动"
+    if code == 2:
+        return "降低安装高度 或 擦探头"
+    if code == 3:
+        return "P2 P3 要装同款光电"
+    return "重试一次"
+
+
+def _site_scan_run(group, seconds, sh):
+    # 采样本 + 判定，返回 (ok, why, lo, hi, thr, okc)
+    idx = _site_scan_idx(group)
+    if group == 1:
+        head = "扫描 P1 P4"
+        tip = "车往左偏一趟 再往右偏"
+        na = "P1"
+        nb = "P4"
+    else:
+        head = "扫描 P2 P3"
+        tip = "车放线上 慢慢左右移动"
+        na = "P2"
+        nb = "P3"
+    _ui_head(head)
+    rcu.SetDisplayStringXY(8, 34, tip, _UI_C_HI, 0x0000, 0)
+    if sh < 280:
+        top = 58
+        h = 26
+    else:
+        top = 66
+        h = 36
+    n = int(seconds * 20)
+    if n < 8:
+        n = 8
+    buf = [[], []]
+    for k in range(n):
+        for j in range(2):
+            v = sensor.GetLightSensor(idx[j] + 1)
+            buf[j].append(v)
+            nm = na
+            if j == 1:
+                nm = nb
+            rcu.SetDisplayStringXY(8, top + j * h, nm + _ui_i(v, 8), _UI_C_TXT, 0x0000, 0)
+        if sh >= 280:
+            rcu.SetDisplayStringXY(8, sh - 64, "剩余 " + _ui_f1((n - k) / 20.0) + " 秒", _UI_C_DIM, 0x0000, 0)
+            _ui_bar(sh - 44, (k + 1) * 100 // n, sh)
+        rcu.SetWaitForTime(0.05)
+    lo = [0, 0]
+    hi = [0, 0]
+    thr = [0, 0]
+    okc = [0, 0]
+    for j in range(2):
+        buf[j].sort()
+        lo[j], hi[j], thr[j], okc[j] = _site_calc(buf[j])
+    good = [0, 0]
+    for j in range(2):
+        good[j] = _site_scan_one(lo[j], hi[j], okc[j])
+    ok = 0
+    code = 0
+    why = ""
+    if good[0] == 1 and good[1] == 1:
+        if group == 0:
+            # P2/P3 必须同量级：差太多归一化会被强的一路主导
+            s0 = hi[0] - lo[0]
+            s1 = hi[1] - lo[1]
+            small = s0
+            big = s1
+            if s1 < s0:
+                small = s1
+                big = s0
+            if small * 100 < big * _SITE_SPAN_REL:
+                code = 3
+                why = "黑白差 " + str(small) + " 对 " + str(big)
+            else:
+                ok = 1
+        else:
+            ok = 1
+    else:
+        j = 0
+        if good[0] == 1:
+            j = 1
+        nm = na
+        if j == 1:
+            nm = nb
+        if okc[j] == 0:
+            code = 1
+            why = nm + " 一直没压线"
+        else:
+            code = 2
+            why = nm + " 只有 " + str(hi[j] - lo[j])
+    return ok, code, why, lo, hi, thr, okc
+
+
+def _site_scan_show(group, ok, code, why, lo, hi, thr, okc, sh):
+    if group == 1:
+        head = "扫描 P1 P4"
+        na = "P1"
+        nb = "P4"
+    else:
+        head = "扫描 P2 P3"
+        na = "P2"
+        nb = "P3"
+    _ui_head(head)
+    if ok == 1:
+        rcu.SetDisplayStringXY(8, 34, _ui_pad(na + nb + " 扫描成功", 20), _UI_C_OK, 0x0000, 0)
+        _site_beep(2)
+    else:
+        rcu.SetDisplayStringXY(8, 34, _ui_pad(na + nb + " 扫描失败", 20), _UI_C_BAD, 0x0000, 0)
+        _site_beep(3)
+    _ui_rule(58)
+    if sh < 280:
+        top = 60
+        h = 28
+        y_info = 172
+        y_tip = 192
+    else:
+        top = 68
+        h = 44
+        y_info = 226
+        y_tip = 250
+    for j in range(2):
+        nm = na
+        if j == 1:
+            nm = nb
+        if okc[j] == 0:
+            line = nm + "  没扫到线"
+            c = _UI_C_BAD
+        else:
+            # 标明白值 / 黑值，不用再猜哪个是线：
+            #   两款光电都是「越白读数越大」，所以大的一定是白底、小的一定是黑线。
+            #   黑线地图 -> 压线看「黑」那个数；白线地图 -> 压线看「白」那个数。
+            line = nm + "  白" + str(hi[j]) + " 黑" + str(lo[j]) + " (" + str(thr[j]) + ")"
+            c = _UI_C_TXT
+            if _site_scan_one(lo[j], hi[j], okc[j]) == 0:
+                c = _UI_C_BAD
+        rcu.SetDisplayStringXY(8, top + j * h, _ui_pad(line, 24), c, 0x0000, 0)
+    if ok == 1:
+        rcu.SetDisplayStringXY(8, y_info, "黑白差 " + str(hi[0] - lo[0]) + " / " + str(hi[1] - lo[1]), _UI_C_DIM, 0x0000, 0)
+        rcu.SetDisplayStringXY(8, y_tip, "已记住 重跑不用再学", _UI_C_OK, 0x0000, 0)
+    else:
+        rcu.SetDisplayStringXY(8, y_info, _ui_pad(why, 20), _UI_C_BAD, 0x0000, 0)
+        rcu.SetDisplayStringXY(8, y_tip, _site_scan_advice(group, code), _UI_C_HI, 0x0000, 0)
+
+
+def site_scan(group, seconds, hold, sh):
+    # 只扫一组：成功就只写这一组的黑白差和阈值，另一组原样保留。
+    # 这样 P2P3 用同款、P1P4 用另一款也能各自标定，互不覆盖。
     if sh < 280:
         sh = 240
     else:
         sh = 320
-    if _site_mode(mode) == 7:
-        _site_learn_trace(seconds, sh)
-    else:
-        _site_learn_4(seconds, sh)
+    if seconds < 2:
+        seconds = 2
+    if seconds > 30:
+        seconds = 30
+    ok, code, why, lo, hi, thr, okc = _site_scan_run(group, seconds, sh)
+    _site_scan_show(group, ok, code, why, lo, hi, thr, okc, sh)
+    if ok == 1:
+        idx = _site_scan_idx(group)
+        for j in range(2):
+            i = idx[j]
+            span = hi[j] - lo[j]
+            if span < 0:
+                span = -span
+            if span > _SITE_SPAN_MAX:
+                span = _SITE_SPAN_MAX
+            rcu.SetData(_SITE_SPAN_BASE + i, span)
+            sensor.SetLightSensorThreshold(i + 1, thr[j])
     if hold == 1:
         _ui_foot("点屏幕继续", sh)
+        _site_hold()
+    return ok
+
+
+# ---------------- 场地学习面板：按 E007 自动出两个按钮 ----------------
+#   E007 = 7    -> 循迹卡：按钮「扫描 CH3 4 5」/「扫描 CH1 2 6 7」
+#   E007 = 其它 -> 4 光电：按钮「扫描 P2 P3」/「扫描 P1 P4」
+#   点按钮 -> 只扫这一组（另一组原样保留）-> 出结果 -> 点屏幕回菜单；左键退出。
+#
+#   为什么分两组扫：
+#     P2/P3（CH3/4/5）是巡线误差的来源，两路必须灵敏度一致，
+#       差太多时归一化会被强的那一路单向主导，车一直朝一边转（混用两款光电就是这样）。
+#     P1/P4（CH1/2/6/7）只做路口判断，走的是二值 + 各自阈值，混用不同款也完全没关系。
+#   一次扫全部会被最弱的那一路把总分拉下来，怎么学都「不合格」；分组就各自算各自的。
+
+def _site_trace_chs(group):
+    # group 0 = 中间三路（误差来源），1 = 外侧四路（路口判断）
+    if group == 1:
+        return [1, 2, 6, 7]
+    return [3, 4, 5]
+
+
+def _site_btn_geo(sh):
+    # 两个按钮的 y 和高度。画按钮和判定点击共用这一套，改坐标两边一起变
+    if sh < 280:
+        return 56, 116, 52
+    return 62, 146, 70
+
+
+def _site_tap():
+    # 等一次点击，返回 (x, y)；按左键返回 (-1, -1)
+    # 必须等手指抬起来再返回，否则一次长按会被菜单连续判成好几次点击
+    while True:
+        if rcu.GetLeftButton():
+            return -1, -1
+        if rcu.GetTouchScreen():
+            x = rcu.GetTouchScreenX()
+            y = rcu.GetTouchScreenY()
+            n = 0
+            while rcu.GetTouchScreen() and n < 40:
+                rcu.SetWaitForTime(0.05)
+                n = n + 1
+            return x, y
+        rcu.SetWaitForTime(0.05)
+
+
+def _site_menu_hit(x, y, sh):
+    y1, y2, h = _site_btn_geo(sh)
+    if y1 <= y <= y1 + h:
+        return 0
+    if y2 <= y <= y2 + h:
+        return 1
+    return -1
+
+
+def _site_menu_draw(mode, seconds, sh, sw):
+    if mode == 7:
+        _ui_head("场地学习 · 循迹卡")
+        a1 = "扫描 CH3 4 5"
+        a2 = "中间三路 误差来源"
+        b1 = "扫描 CH1 2 6 7"
+        b2 = "外侧四路 路口判断"
+    else:
+        _ui_head("场地学习 · 4 光电")
+        a1 = "扫描 P2 P3"
+        a2 = "误差来源 要求同款"
+        b1 = "扫描 P1 P4"
+        b2 = "外侧两路 路口判断"
+    y1, y2, h = _site_btn_geo(sh)
+    m = 12
+    w = sw - m * 2
+    _ui_btn(m, y1, w, h, _UI_C_TITLE)
+    _ui_btn(m, y2, w, h, _UI_C_TITLE)
+    _ui_ctext(m, y1 + 8, w, a1, _UI_C_TXT)
+    _ui_ctext(m, y1 + h - 24, w, a2, _UI_C_DIM)
+    _ui_ctext(m, y2 + 8, w, b1, _UI_C_TXT)
+    _ui_ctext(m, y2 + h - 24, w, b2, _UI_C_DIM)
+    _ui_foot("E007=" + str(rcu.GetData(7)) + " · 每组 " + str(seconds) + " 秒", sh)
+
+
+def _site_trace_scan(group, seconds, sh):
+    # 循迹卡的单组扫描：只采这一组的通道，算阈值写回卡片
+    chs = _site_trace_chs(group)
+    nc = len(chs)
+    if group == 1:
+        head = "扫描 CH1 2 6 7"
+        tip = "车往左偏一趟 再往右偏"
+    else:
+        head = "扫描 CH3 4 5"
+        tip = "车压线上 慢慢左右移动"
+    _ui_head(head)
+    rcu.SetDisplayStringXY(8, 34, tip, _UI_C_HI, 0x0000, 0)
+    if sh < 280:
+        top = 58
+        hh = 24
+    else:
+        top = 66
+        hh = 36
+    n = int(seconds * 20)
+    if n < 8:
+        n = 8
+    buf = []
+    for j in range(nc):
+        buf.append([])
+    for k in range(n):
+        for j in range(nc):
+            v = trace.GetTraceV2I2C(_SITE_TRACE_PORT, chs[j])
+            buf[j].append(v)
+            rcu.SetDisplayStringXY(8, top + j * hh, "CH" + str(chs[j]) + _ui_i(v, 6), _UI_C_TXT, 0x0000, 0)
+        if sh >= 280:
+            rcu.SetDisplayStringXY(8, sh - 64, "剩余 " + _ui_f1((n - k) / 20.0) + " 秒", _UI_C_DIM, 0x0000, 0)
+            _ui_bar(sh - 44, (k + 1) * 100 // n, sh)
+        rcu.SetWaitForTime(0.05)
+    lo = []
+    hi = []
+    thr = []
+    okc = []
+    for j in range(nc):
+        buf[j].sort()
+        a, b, c, d = _site_calc(buf[j])
+        lo.append(a)
+        hi.append(b)
+        thr.append(c)
+        okc.append(d)
+    # 判定：每一路都要扫到黑白两侧、黑白差够大（一组里有一路不合格就整组失败）
+    ok = 1
+    code = 0
+    why = ""
+    span_min = 0
+    for j in range(nc):
+        sp = hi[j] - lo[j]
+        if j == 0 or sp < span_min:
+            span_min = sp
+        if okc[j] != 1:
+            ok = 0
+            if code == 0:
+                code = 1
+                why = "CH" + str(chs[j]) + " 一直没压线"
+        elif sp < _SITE_TRACE_MIN:
+            ok = 0
+            if code == 0:
+                code = 2
+                why = "CH" + str(chs[j]) + " 只有 " + str(sp)
+    if ok == 1:
+        for j in range(nc):
+            trace.SetTraceV2Threshold(_SITE_TRACE_PORT, chs[j], thr[j])
+    _site_trace_show(group, chs, ok, code, why, lo, hi, thr, okc, span_min, sh)
+    return ok
+
+
+def _site_trace_show(group, chs, ok, code, why, lo, hi, thr, okc, span_min, sh):
+    nc = len(chs)
+    if group == 1:
+        head = "扫描 CH1 2 6 7"
+    else:
+        head = "扫描 CH3 4 5"
+    _ui_head(head)
+    if ok == 1:
+        rcu.SetDisplayStringXY(8, 34, _ui_pad("扫描成功 已记住", 20), _UI_C_OK, 0x0000, 0)
+        _site_beep(2)
+    else:
+        rcu.SetDisplayStringXY(8, 34, _ui_pad("扫描失败", 20), _UI_C_BAD, 0x0000, 0)
+        _site_beep(3)
+    _ui_rule(58)
+    if sh < 280:
+        top = 62
+        hh = 26
+        y_info = 174
+        y_tip = 194
+    else:
+        top = 70
+        hh = 38
+        y_info = 232
+        y_tip = 256
+    for j in range(nc):
+        sp = hi[j] - lo[j]
+        if okc[j] != 1:
+            line = "CH" + str(chs[j]) + "  没扫到线"
+            c = _UI_C_BAD
+        else:
+            line = "CH" + str(chs[j]) + "  阈" + str(thr[j]) + "  差" + str(sp)
+            c = _UI_C_TXT
+            if sp < _SITE_TRACE_MIN:
+                c = _UI_C_BAD
+        rcu.SetDisplayStringXY(8, top + j * hh, _ui_pad(line, 22), c, 0x0000, 0)
+    if ok == 1:
+        rcu.SetDisplayStringXY(8, y_info, "最小黑白差 " + str(span_min), _UI_C_DIM, 0x0000, 0)
+        rcu.SetDisplayStringXY(8, y_tip, "已记住 重跑不用再学", _UI_C_OK, 0x0000, 0)
+    else:
+        rcu.SetDisplayStringXY(8, y_info, _ui_pad(why, 20), _UI_C_BAD, 0x0000, 0)
+        rcu.SetDisplayStringXY(8, y_tip, _site_scan_advice(group, code), _UI_C_HI, 0x0000, 0)
+
+
+def site_panel(seconds, sh):
+    # 「场地学习」积木的入口：按 E007 出按钮，点哪个扫哪一组
+    #   一次只扫一组，另一组的数据原样保留，所以 P2P3 用同款、P1P4 用另一款也能各自标定
+    if sh < 280:
+        sh = 240
+        sw = 320
+    else:
+        sh = 320
+        sw = 240
+    if seconds < 2:
+        seconds = 2
+    if seconds > 30:
+        seconds = 30
+    seconds = int(seconds)
+    mode = _site_mode(0)
+    while True:
+        _site_menu_draw(mode, seconds, sh, sw)
+        x, y = _site_tap()
+        if x < 0:
+            _ui_head("场地学习")
+            rcu.SetDisplayStringXY(8, 40, "已退出 数据已保存", _UI_C_DIM, 0x0000, 0)
+            return
+        g = _site_menu_hit(x, y, sh)
+        if g < 0:
+            continue
+        if mode == 7:
+            _site_trace_scan(g, seconds, sh)
+        else:
+            site_scan(g, seconds, 0, sh)
+        _ui_foot("点屏幕回菜单 · 左键退出", sh)
         _site_hold()
 `;
 
@@ -591,7 +897,7 @@ def site_learn(mode, seconds, hold, sh):
 # ============================================================
 
 _TUNE_PORT     = 1        # 循迹卡插在哪个端口
-_TUNE_BASE     = 40       # 整定时的默认基础速度（积木上的「速度」参数会覆盖它）
+_TUNE_BASE     = 50       # 整定时的默认基础速度（积木上的「速度」参数会覆盖它）
 _TUNE_CONTRAST = 300      # 循迹卡模拟值极差门槛（和 PID巡线 一致）
 _TUNE_ON       = 50       # 黑度门槛（和 PID巡线 一致）
 _TUNE_TICK_HZ  = 200      # 兜底控制频率（拍/秒）；实际频率开机时实测，见 _tune_hz()
@@ -604,6 +910,9 @@ _TUNE_HYST     = 5.0      # 继电器滞环宽度（误差量纲 ±100）。太�
 _TUNE_PEAK_PCT = 85       # 半周期幅值取 85 分位，不用最大值（抗单拍饱和尖峰）
 _TUNE_VREF     = 80.0     # 电压补偿基准（和 PID巡线 的 PID_VOLT_REF 一致）
 _TUNE_MIN_AMP  = 12.0     # 电压补偿后振幅小于这个 -> 摆不起来，直接说清楚原因
+_TUNE_MIN_SPAN = 200      # 4 光电：这一路的黑白差小于这个就当没学过（混用的弱路常在这附近）
+_TUNE_SPAN_REL = 45       # 4 光电：某路黑白差不到两路中位数的 45% -> 数据不可信
+_TUNE_SPAN_BASE = 11      # 黑白差存在哪：P1~P4 -> E011~E014（必须和场地学习、PID巡线一致）
 
 _TUNE_WHITE   = 0         # 1 = 白线
 _TUNE_OK      = 0
@@ -634,7 +943,7 @@ except:
 # 用循迹卡的人就会看到「没有场地学习数据」——其实卡片好好的。
 # 现在 E007 没记录时先看哪边真的有数据，并缓存下来（不能每拍都去读 I2C）。
 _TUNE_MODE    = -1
-_TUNE_DIAG    = ""        # 失败时的诊断信息（E007 / E001~E004 实际值）
+_TUNE_DIAG    = ""        # 失败时的诊断信息（E007 / E011~E014 实际值）
 
 # 4 光电：从场地学习存下的数据还原「压线光值」和「黑白差（带符号）」
 _TUNE_CZ_V = [-1.0, -1.0, -1.0, -1.0]
@@ -681,18 +990,51 @@ def _tune_clamp(v):
 
 
 def _tune_cz_ok(i):
-    # 第 i 路有没有可用的场地学习数据：黑白差（E00i）和阈值（中点）都有效
-    span = rcu.GetData(i)
-    if span < 50 or span > 4095:
+    # 第 i 路有没有可用的场地学习数据：黑白差 + 中点 + 两端都在量程内
+    span = rcu.GetData(_TUNE_SPAN_BASE + i - 1)
+    if span < _TUNE_MIN_SPAN or span > 4095:
         return False
     mid = sensor.GetLightSensorThreshold(i)
-    return mid > 0 and mid <= 4095
+    if mid <= 0 or mid > 4095:
+        return False
+    half = span // 2
+    # 黑白两端都必须落在 0~4095。
+    # 混用不同款光电、或者换了安装高度之后，旧的示教值会算出一个越界的「底色」，
+    # 那套数据已经跟当前传感器对不上了 —— 用它归一化会得到恒定偏差。
+    if mid - half < 0 or mid + half > 4095:
+        return False
+    return True
+
+
+def _tune_cz_rel_ok():
+    # P2 / P3 的黑白差是否处在同一量级。
+    #   混用 BE-1146（灵敏度低）和 BE-1158（改进版）时，两路能差 3~5 倍：
+    #   弱的那一路归一化后动态范围被压得很窄（只在 0.4~0.6 之间变化），
+    #   误差就被强的那一路单向主导，车一直朝一个方向转 —— 看起来就像扫不到线。
+    s2 = rcu.GetData(_TUNE_SPAN_BASE + 1)
+    s3 = rcu.GetData(_TUNE_SPAN_BASE + 2)
+    if s2 < _TUNE_MIN_SPAN or s3 < _TUNE_MIN_SPAN:
+        return False
+    lo = s2
+    if s3 < lo:
+        lo = s3
+    hi = s2
+    if s3 > hi:
+        hi = s3
+    return lo * 100 >= hi * _TUNE_SPAN_REL
 
 
 def _tune_has_cz():
-    # 误差只由 P2 / P3 两路算出来，这两路有数据才算「学过」。
+    # 误差只由 P2 / P3 两路算出来，这两路有数据、自洽、量级一致才算「能用」。
     # P1 / P4 是给路口判断用的，缺了不影响整定。
-    return _tune_cz_ok(2) and _tune_cz_ok(3)
+    return _tune_cz_ok(2) and _tune_cz_ok(3) and _tune_cz_rel_ok()
+
+
+def _tune_cz_why():
+    # 4 光电数据不能用时，说清楚是哪一种，别一律甩「没有场地学习数据」
+    if _tune_cz_ok(2) and _tune_cz_ok(3):
+        return "P2P3黑白差差太多"
+    return "没有场地学习数据"
 
 
 def _tune_has_trace():
@@ -721,7 +1063,7 @@ def _tune_detect():
         _TUNE_MODE = 0
     elif _tune_has_trace():
         # 先判卡：能实时读到 7 路有效模拟值是「硬证据」。
-        # E001~E004 只是历史学习数据，换过阵列不会自动清，
+        # E011~E014 只是历史学习数据，换过阵列不会自动清，
         # 拿它当第一判据会把「插着卡、但以前学过 4 光电」的人判错。
         _TUNE_MODE = 1
     elif _tune_has_cz():
@@ -738,21 +1080,16 @@ def _tune_trace_on():
 
 
 def _tune_diag():
-    # 失败时把「卡里到底存了什么」摊出来，省得只能猜
+    # 失败时把「卡里到底存了什么」摊出来，省得只能猜。
+    # 屏幕只有 240 宽，一行放不下 4 路 + E007，所以 4 光电只报 P2/P3
+    # （这两路才是误差来源），P1/P4 只影响路口判断，不影响整定。
     m = rcu.GetData(7)
-    if m == 7:
-        s = "E007=7 循迹卡"
-    elif m == 4:
-        s = "E007=4 4光电"
-    else:
-        s = "E007=" + str(m) + " 未设"
-    if not _tune_trace_on():
-        s = s + "  E1~4 "
-        for i in range(1, 5):
-            if i > 1:
-                s = s + "/"
-            s = s + str(rcu.GetData(i))
-    return s
+    if _tune_trace_on():
+        if m == 7:
+            return "E007=7 循迹卡"
+        return "E007=" + str(m) + " 按循迹卡走"
+    s = "P2 " + str(rcu.GetData(_TUNE_SPAN_BASE + 1)) + "  P3 " + str(rcu.GetData(_TUNE_SPAN_BASE + 2))
+    return s + "  E007=" + str(m)
 
 
 def _tune_hold():
@@ -810,12 +1147,12 @@ def _tune_err_trace():
 
 
 def _tune_prep_cz():
-    # 4 光电：从 E001~E004（黑白差）+ 阈值（中点）还原压线光值
+    # 4 光电：从 E011~E014（黑白差）+ 阈值（中点）还原压线光值
     for i in range(1, 5):
         if not _tune_cz_ok(i):
             _TUNE_CZ_V[i - 1] = -1.0
             continue
-        span = rcu.GetData(i)
+        span = rcu.GetData(_TUNE_SPAN_BASE + i - 1)
         mid = sensor.GetLightSensorThreshold(i)
         half = span // 2
         if _TUNE_WHITE == 1:
@@ -825,14 +1162,41 @@ def _tune_prep_cz():
             _TUNE_CZ_V[i - 1] = mid - half
             _TUNE_CZ_S[i - 1] = float(span)
     # P2 / P3 才是误差来源，缺了这两路就没法归一化（P1 / P4 只管路口）
-    return _TUNE_CZ_V[1] >= 0.0 and _TUNE_CZ_V[2] >= 0.0
+    if _TUNE_CZ_V[1] < 0.0 or _TUNE_CZ_V[2] < 0.0:
+        return False
+    # 两路黑白差差太多（混用不同款光电 / 一路装得太高）就不做整定：
+    # 用这种数据归一化，误差会被强的那一路单向主导，车只会朝一边转
+    return _tune_cz_rel_ok()
+
+
+def _tune_on_line(i):
+    # 这一路是否压线：用控制器里的阈值（场地学习是逐路写的，混用不同款也不受影响）
+    #   黑线：光值低于阈值 = 压线；白线：高于阈值 = 压线
+    mid = sensor.GetLightSensorThreshold(i)
+    if mid <= 0 or mid > 4095:
+        # 阈值没写过：退回官方数字量（它也是按逐路阈值判的）
+        d = sensor.GetLightSensorData(i)
+        if _TUNE_WHITE == 1:
+            return d == 1
+        return d == 0
+    v = sensor.GetLightSensor(i)
+    if _TUNE_WHITE == 1:
+        return v >= mid
+    return v < mid
 
 
 def _tune_cz_norm(i):
     # 归一化：压线 ≈ 0，离线上 ≈ 1（黑白线通用）
     if _TUNE_CZ_V[i - 1] < 0.0:
         return None
-    return (sensor.GetLightSensor(i) - _TUNE_CZ_V[i - 1]) / _TUNE_CZ_S[i - 1]
+    n = (sensor.GetLightSensor(i) - _TUNE_CZ_V[i - 1]) / _TUNE_CZ_S[i - 1]
+    # 限幅：混用不同款光电时真实黑白差可能远大于示教值，
+    # 归一化会冲到 10 以上 -> 误差恒定巨大 -> 满舵 -> 车一直转圈
+    if n < -0.5:
+        return -0.5
+    if n > 2.0:
+        return 2.0
+    return n
 
 
 def _tune_err_cz():
@@ -840,11 +1204,16 @@ def _tune_err_cz():
     n3 = _tune_cz_norm(3)
     if n2 is not None and n3 is not None:
         return ((n3 - n2) * 100.0, True)
-    # 没有场地学习数据：退回原始光值差（量纲几千，算出来的 Kp 会很小）
-    a = float(sensor.GetLightSensor(3) - sensor.GetLightSensor(2))
-    if _TUNE_WHITE == 1:
-        a = -a
-    return (a, True)
+    # 没有可用的示教数据：不再退回「原始光值差」。
+    # 混用两款光电时白底读数本身就能差 2000 以上，那个差值是恒定偏差，
+    # 跟线在哪无关 -> 车一直朝一个方向转。
+    # 改用二值差（每路用自己控制器里的阈值），方向永远是对的，量纲也是 ±100。
+    a = 0
+    if _tune_on_line(2):
+        a = a + 1
+    if _tune_on_line(3):
+        a = a - 1
+    return (a * 100.0, True)
 
 
 def _tune_err():
@@ -968,7 +1337,7 @@ def _tune_loop(amp, tmax, base, sh):
     # 算出来的 Kp 填进去等于没调。这里必须先拦住。
     if not _tune_trace_on():
         if not _tune_prep_cz():
-            _TUNE_WHY = "没有场地学习数据"
+            _TUNE_WHY = _tune_cz_why()
             _TUNE_DIAG = _tune_diag()
             return False
 
@@ -1214,6 +1583,8 @@ def _tune_advice(why):
         return "降低速度 让摆幅变大"
     if why == "没有场地学习数据":
         return "先跑场地学习 再试"
+    if why == "P2P3黑白差差太多":
+        return "换同款光电 或 调高度"
     return "换一段直道 再试一次"
 
 
@@ -1308,7 +1679,7 @@ def autotune_pid(spd, amp, tmax, white, sh, hold):
     if not _tune_trace_on():
         if not _tune_prep_cz():
             _TUNE_OK = 0
-            _TUNE_WHY = "没有场地学习数据"
+            _TUNE_WHY = _tune_cz_why()
             _TUNE_DIAG = _tune_diag()
             _TUNE_TICKS = 0
             _TUNE_NPER = 0
@@ -1669,6 +2040,7 @@ def servo_release(kind):
                 block_vFKdnEQUZCVetfTBMaFH: function (block) {
                     ScratchBlocks.Python.Import("servo");
                     ScratchBlocks.Python.Import("rcu");
+                    ScratchBlocks.Python.Import("motor");
 
                     const ports = String(
                         block.getFieldValue("menu_KmTtvwKsxqccPDNHoIPt") ||
@@ -1680,12 +2052,15 @@ def servo_release(kind):
                     // 4 行正好铺满竖屏，不会像原来那样行距 70px 却只有 16px 字高。
                     // 只选了一部分端口时，对应的格子空着，位置仍然固定 ——
                     // 看习惯了就不用每次重新找 P几 在哪。
+                    // 最下面单独一行是车体转角（隔一条线），和舵机分开看。
                     const isM6 =
                         TeStQmZxNvRbLhJdWkCpBlock._detectDevice() === "M6";
                     const SH = isM6 ? 240 : 320;
                     const COLS = [16, 136]; // 两列的左边界
                     const TOP = isM6 ? 40 : 52; // 第一行的 y
                     const DY = isM6 ? 42 : 58; // 行距
+                    const Y_BODY_RULE = isM6 ? 184 : 250; // 车体行上方的分隔线
+                    const Y_BODY = isM6 ? 190 : 256; // 车体行的 y
 
                     const draws = [];
                     for (let i = 1; i <= 8; i++) {
@@ -1698,13 +2073,29 @@ def servo_release(kind):
                     }
                     if (draws.length === 0) draws.push("pass");
 
+                    // 车体转角：正 = 右转，负 = 左转。左键清零后重新计。
+                    draws.push(
+                        `rcu.SetDisplayStringXY(16, ${Y_BODY}, "车体转角" + _ui_s1(_ui_body_deg()) + "°", _UI_C_HI, 0x0000, 0)`
+                    );
+
+                    // 左键：编码清零 -> 车体转角从 0 重新算
+                    const reset = [
+                        "motor.SetMotorCode(1)",
+                        "motor.SetMotorCode(2)",
+                    ];
+
                     const initLines = [];
                     for (let i = 1; i <= 8; i++) {
                         initLines.push(`servo.SetMagneticServoMotor(${i}, 0)`);
                     }
-                    // 标题栏 / 底栏只画一次，跟着初始化走
-                    initLines.push('_ui_head("舵机角度")');
-                    initLines.push('_ui_foot("8 路 · 实时刷新", ' + SH + ")");
+                    // 标题栏 / 底栏 / 分隔线只画一次，跟着初始化走
+                    initLines.push('_ui_head("角度")');
+                    initLines.push(
+                        "rcu.SetLCDRectangle2(0, " +
+                            Y_BODY_RULE +
+                            ", 238, 1, 1, _UI_LINE)"
+                    );
+                    initLines.push('_ui_foot("左键 角度清零", ' + SH + ")");
 
                     const ind = (arr, n) =>
                         arr.map((l) => "    ".repeat(n) + l).join("\n");
@@ -1715,11 +2106,14 @@ def servo_release(kind):
                     if (inPanel()) {
                         // 面板内：定义「每帧刷新」函数（只画数值，不画标题），
                         // 并把初始化 + 注册语句交给任务体
-                        const frameName = "_p_frame_angles_" + ports;
-                        Py.functionNames_["面板-舵机角度刷新-" + ports] =
+                        const frameName = "_p_frame_deg_" + ports;
+                        Py.functionNames_["面板-角度刷新-" + ports] =
                             "\ndef " +
                             frameName +
                             "():\n" +
+                            "    if rcu.GetLeftButton():\n" +
+                            ind(reset, 2) +
+                            "\n" +
                             ind(draws, 1) +
                             "\n";
 
@@ -1732,10 +2126,13 @@ def servo_release(kind):
                     }
 
                     // 面板外：独立死循环显示（加 0.05 秒节拍，不再全速刷屏）
-                    Py.functionNames_["显示舵机角度"] =
+                    Py.functionNames_["显示角度"] =
                         "\ndef show_angles():\n" +
                         ind(initLines, 1) +
                         "\n    while True:\n" +
+                        "        if rcu.GetLeftButton():\n" +
+                        ind(reset, 3) +
+                        "\n" +
                         ind(draws, 2) +
                         "\n        rcu.SetWaitForTime(0.05)\n";
 
@@ -2059,8 +2456,6 @@ def servo_release(kind):
 
                     const Py = ScratchBlocks.Python;
 
-                    // 0 = 自动（读 E007）  4 = 4 光电  7 = 循迹卡
-                    const mode = String(block.getFieldValue("SITE_MODE") || "0");
                     let secs = "";
                     try {
                         secs = Py.valueToCode(block, "SITE_SEC", 16);
@@ -2069,11 +2464,8 @@ def servo_release(kind):
                     }
                     if (!secs) secs = "8";
 
-                    // 面板里跑：结果停在屏幕上等你看完再返回（否则面板会立刻重绘把它盖掉）
-                    const hold = inPanel() ? "1" : "0";
-
-                    // 屏高：M6 是 240，E6/E7 是 320。场地学习原来写死 320 的坐标，
-                    // 在 M6 上标题和最后一行会跑到屏幕外面，所以这里跟自动整定一样按设备传。
+                    // 屏高：M6 是 240（横屏），E6/E7 是 320（竖屏）。
+                    // 面板里按钮的坐标和宽度都按这个值算，所以必须传对。
                     const sh =
                         TeStQmZxNvRbLhJdWkCpBlock._detectDevice() === "M6"
                             ? "240"
@@ -2082,17 +2474,9 @@ def servo_release(kind):
                     Py.functionNames_["界面工具"] = UI_CORE;
                     Py.functionNames_["场地学习"] = SITE_CORE;
 
-                    return (
-                        "site_learn(" +
-                        mode +
-                        ", " +
-                        secs +
-                        ", " +
-                        hold +
-                        ", " +
-                        sh +
-                        ")\r\n"
-                    );
+                    // 模式不再由积木选：site_panel 内部读 E007，
+                    // 4 光电出「P2P3 / P1P4」两个按钮，循迹卡出「CH345 / CH1267」两个按钮
+                    return "site_panel(" + secs + ", " + sh + ")\r\n";
                 },
                 block_AutoTunePidQmZxNvRbLhJd: function (block) {
                     ScratchBlocks.Python.Import("rcu");
@@ -2109,7 +2493,7 @@ def servo_release(kind):
                     } catch (e) {
                         spd = "";
                     }
-                    if (!spd) spd = "40";
+                    if (!spd) spd = "50";
 
                     let amp = "";
                     try {
@@ -2255,7 +2639,7 @@ def servo_release(kind):
                 {
                     opcode: "block_vFKdnEQUZCVetfTBMaFH",
                     blockType: "command",
-                    text: "显示舵机角度 [menu_KmTtvwKsxqccPDNHoIPt]",
+                    text: "显示角度 [menu_KmTtvwKsxqccPDNHoIPt]",
                     arguments: {
                         menu_KmTtvwKsxqccPDNHoIPt: {
                             type: ArgumentType.STRING,
@@ -2314,13 +2698,8 @@ def servo_release(kind):
                 {
                     opcode: "block_SiteLearnQzXvBnMkLpRt",
                     blockType: "command",
-                    text: "场地学习 [SITE_MODE] 扫描 [SITE_SEC] 秒",
+                    text: "场地学习 每组扫描 [SITE_SEC] 秒",
                     arguments: {
-                        SITE_MODE: {
-                            type: ArgumentType.STRING,
-                            menu: "menu_site_mode",
-                            defaultValue: "0",
-                        },
                         SITE_SEC: {
                             type: ArgumentType.NUMBER,
                             defaultValue: "8",
@@ -2339,7 +2718,7 @@ def servo_release(kind):
                         },
                         TUNE_SPD: {
                             type: ArgumentType.NUMBER,
-                            defaultValue: "40",
+                            defaultValue: "50",
                         },
                         TUNE_AMP: {
                             type: ArgumentType.NUMBER,
@@ -2417,7 +2796,6 @@ def servo_release(kind):
                 menu_KmTtvwKsxqccPDNHoIPt: "menu_KmTtvwKsxqccPDNHoIPt",
                 menu_panel_dev: "menu_panel_dev",
                 menu_panel_dir: "menu_panel_dir",
-                menu_site_mode: "menu_site_mode",
                 menu_tune_color: "menu_tune_color",
                 menu_servo_type: "menu_servo_type",
                 menu_servo_port: "menu_servo_port",
@@ -2496,23 +2874,6 @@ def servo_release(kind):
             {
                 text: "任务1在下方",
                 value: "1",
-            },
-        ];
-    }
-
-    menu_site_mode() {
-        return [
-            {
-                text: "自动识别",
-                value: "0",
-            },
-            {
-                text: "4 光电",
-                value: "4",
-            },
-            {
-                text: "循迹卡",
-                value: "7",
             },
         ];
     }

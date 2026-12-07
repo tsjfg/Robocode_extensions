@@ -11,10 +11,12 @@ import trace
 #  传感器安装：车头朝前，从车的左侧到右侧依次编号
 #      4 光电 (E007 = 4) ： P1 P2 P3 P4
 #           巡线  -> 差值法：误差 = 光值(P3) - 光值(P2)
-#                    用「示教 4光电」积木学习过 -> 误差归一化到 ±100（黑白线同号）
-#                    没学过         -> 原始模拟光值（量纲几百~几千，黑白线反号）
+#                    示教数据可用 -> 误差归一化到 ±100（黑白线同号）
+#                    示教数据不可用（没学过 / 混用不同款光电被剔除）
+#                                 -> 二值差 ×100（每路用自己控制器里的阈值）
+#                    两种都是 ±100 量纲，所以 4 光电一律用「循迹卡」那组增益
 #           压线  -> 学过 -> 按光值判（免疫数字量极性差异）
-#                    没学过 -> sensor.GetLightSensorData(i) == line_color()
+#                    没学过 -> sensor.GetLightSensorData(i) != line_color()
 #      循迹卡 (E007 = 7) ： 插在 P1 端口，通道 1~7
 #           巡线  -> 重心法：权重 [-3,-2,-1,0,+1,+2,+3]，error 归一化到 ±100
 #           压线  -> trace.GetTraceV2I2CState(P1端口, i) == trace_level()
@@ -35,6 +37,15 @@ import trace
 # ============================================================
 
 # ------- 地址定义 -------
+#   这几个都在控制器的「数据修改」页填，程序里不用改：
+#       E004 轮胎类型   E005 电机类型   E006 冲出编码值   E007 阵列类型
+#       E017 轮径×10（可选，填了就盖掉 E004 的选表结果）
+#   「初始化」积木会往 E016（轮距×10）/ E017（轮径×10）写一份，
+#   给「数据测试」扩展的「显示角度」用，两边共用一套几何参数。
+PID_TIRE_ADDR  = 4       # E004：轮胎类型（E017 没填时才用它查表）
+PID_TIRE_SMALL = 1       #   1 = 小轮胎 JMC-JM-0209「6525」Φ65 -> 6.5cm
+PID_TIRE_BIG   = 2       #   2 = 大轮胎 JMC-JM-0242「7020」Φ70 -> 7.0cm
+                         #   0 / 没填 -> 按小轮胎算
 PID_MOTOR_ADDR = 5       # E005：马达类型
 PID_MOTOR_WR   = 1       #   1 = 白红电机 BE-3582（200rpm，360 编码/圈，堵转 3.0kgf.cm / 2A）
 PID_MOTOR_GR   = 2       #   2 = 灰红电机 BE-9523（200rpm，2048 编码/圈，堵转 5.0kgf.cm / 5A）
@@ -117,6 +128,46 @@ PID_I_N_LIMIT  = 1000    # 归一化后（±100 量纲）的积分限幅，和�
 PID_TURN_MAX   = 10000   # 「转到线」等线的保险丝（次），防止找不到线时原地转到天荒地老
 PID_TRACE_PORT = 1       # 循迹卡插在哪个端口（P1~P8）
 
+# ------- 「转角度」几何参数：车体转角 -> 编码值 -------
+#  纯靠编码值算，不需要陀螺仪。原理就一句话：车体转过的角度 = 两轮走过的弧长差 / 轮距。
+#      双轮转（绕车身中心）：两轮各走 θ × B/2  -> 编码值 = θ·B·CPR / (360·D)
+#      单轮转（绕另一只轮）：驱动轮走 θ × B    -> 编码值 = θ·B·CPR / (180·D)
+#  所以同样的角度，单轮转的编码值正好是双轮转的两倍 —— 驱动轮要多走一倍的路。
+#
+#  ★ 编码值（CPR）有官方文档依据，《电子器件帮助手册》各电机页「编码精度 / 编码值」：
+#      BE-3582 大型积木减速电机   200rpm   360/圈   堵转 3.0kgf.cm  ≤2A   -> E005 = 1
+#      BE-9523 竞赛版积木减速电机  200rpm  2048/圈   堵转 5.0kgf.cm  ≤5A   -> E005 = 2
+#      BE-3579 中型积木减速电机   160rpm   360/圈   堵转 3.5kgf.cm  ≤1.5A -> E005 = 3
+#    （另有 BE-3568 高速马达 300rpm 780/圈，E005 里没有这一档，
+#      真要用就把本表对应那一格改成 780，否则转角度会少转 2.17 倍）
+#
+#  ★ 轮径：不在代码里填，改成控制器「数据修改」页的地址，两级：
+#      E017  轮径 ×10（0.1cm）—— 最高优先。换非标轮胎 / 轮胎磨薄了，直接填这里，
+#            比如实测 Φ62.5mm 就填 63；「初始化」积木会把生效值回写到这里。
+#      E004  轮胎类型 —— E017 没填或填了脏数据时才查表：
+#              1 = 小轮胎  JMC-JM-0209「6525」  Φ65 × 25mm  ->  6.5 cm
+#              2 = 大轮胎  JMC-JM-0242「7020」  Φ70 × 20mm  ->  7.0 cm
+#              0 或没填 -> 按小轮胎算（老车不填也能跑）
+#    和 E005（电机类型）/ E007（阵列类型）同一套用法，换车只改控制器不改程序。
+#    （轮胎压扁、磨薄会让有效直径小一点点，那部分交给 PID_TURN_TRIM 收）
+#
+#  ★ 轮距（B）是**装配尺寸，官方哪里都没有** —— 它取决于你把电机装在底盘的哪两排孔上。
+#    只能自己量：左右两个轮胎触地点中心距。不想量就按 README「转角度」章那个
+#    「拿官方 move 库当尺子」的标定法反推（不用卡尺，只用编码值）。
+#    填错不会报警，表现只是「转多 / 转少」，用 PID_TURN_TRIM 能整体纠正。
+PID_TIRE_ADDR   = 4        # E004：轮胎类型
+PID_TIRE_SMALL  = 1        #   1 = 小轮胎「6525」Φ65
+PID_TIRE_BIG    = 2        #   2 = 大轮胎「7020」Φ70
+PID_WHEEL_D_TAB = [6.5, 7.0]   # 下标 0 = 小 / 1 = 大，单位 cm（只是 E017 没填时的默认表）
+PID_WHEEL_D_ADDR = 17      # E017：轮径 ×10（0.1cm）——「初始化」积木写，控制器上也能手改
+PID_WHEEL_D_MIN  = 30      #   E017 < 30（3.0cm）当脏数据，退回 E004 查表
+PID_WHEEL_D_MAX  = 200     #   E017 > 200（20.0cm）同上
+PID_WHEEL_B     = 12.0     # 轮距 cm（左右轮触地点中心距）—— 官方没给，要自己量
+PID_ENC_CPR_TAB = [360, 2048, 360]   # 每圈编码值，下标 = E005-1（白红 / 灰红 / 小型）
+PID_TURN_SP     = 40       # 转角度转速（速度单位 0~100）
+PID_TURN_TRIM   = 1.0      # 转角修正系数：实测转多了填 0.95，转少了填 1.05
+PID_TURN_SLOW   = 300      # 目标编码值小于这个数时按目标降速（短转停得更准）
+
 # ------- 「转到线」转正（只对 4 光电生效） -------
 #  4 光电只有 4 路、间距大，两段判定（先到 -> 后到）停下来的时候，
 #  线只是「刚刚压上后到那一路」，车身还差一点点才正对线。
@@ -135,6 +186,17 @@ PID_TURN_SETTLE_SP  = 20    # 转正段转速（比转弯速度 40 慢，避免�
 PID_TURN_SETTLE_MAX = 200   # 转正段保险丝（次）：等不到就停在原地，不报警
 PID_JUNC_EDGE  = 1       # 路口判定：最外侧连续几路压线才算。改成 2 可减少误判
 PID_JUNC_HOLD  = 3       # 路口判定：连续这么多周期都命中才算真路口（防虚线误判）
+
+# ------- 连着两块「巡线遇路口停」选同一种路口 -------
+#  问题：第一块停在右路口之后，车还压着横线，第二块一进循环路口判定就成立，
+#        攒够 PID_JUNC_HOLD 拍立刻又「停」一次 —— 同一个右路口被消耗两次，车几乎没动。
+#        （带「+冲出」的积木没这个问题：它冲过去了，第二块看到的是干净路面。）
+#  修法：第二块发现「上一块就停在这个路口上，而且现在还压着」，先巡线开出去，
+#        离开路口之后再开始找下一个 —— 和「+冲出」的效果一致。
+#  只在前一块「停」在这个路口时才触发；程序刚启动时车摆在哪就停在哪，不受影响。
+PID_JUNC_LEAVE      = 1    # 1 = 开（默认）/ 0 = 关，退回「同一路口停两次」的老行为
+PID_JUNC_LEAVE_MAX  = 2.0  # 开出去最多花多少秒（保险丝），0 = 不限
+PID_JUNC_LEAVE_HOLD = 3    # 连续这么多拍确认「已经离开路口」才算真离开（去抖）
 
 # ------- 大偏差自动降速（直角弯 / 急弯用） -------
 #  为什么需要它：差速被 PID_MAX_OUT 封顶后，速度 50 时饱和输出是
@@ -311,9 +373,13 @@ def param_idx():
     #   0 白红+4光电  1 白红+循迹卡
     #   2 灰红+4光电  3 灰红+循迹卡
     #   4 小型+4光电  5 小型+循迹卡
-    # 注：apply_param() 内部已经内联了同样的算式（复用刚读到的电机序号，
-    #     省一次 E005 读取）；这个函数保留给手写代码查询当前用第几组。
-    return motor_idx() * 2 + mode_idx()
+    # 注：4 光电的误差统一是 ±100 量纲（归一化或二值兜底），
+    #     所以 4 光电实际用的是「同电机 + 循迹卡」那一组，
+    #     这里必须和 apply_param() 保持一致，否则查询积木会显示错组号。
+    i = motor_idx() * 2 + mode_idx()
+    if i % 2 == 0:
+        i = i + 1
+    return i
 
 def apply_param():
     # 按 E005 + E007 把对应那一组装载到「当前生效值」上
@@ -331,7 +397,12 @@ def apply_param():
         PID_KD = PID_SET_CFG[3]
         return
     i = mi * 2 + mode_idx()      # 复用刚读到的 mi，省一次 E005 读取
-    if i % 2 == 0 and cz_normed_ready():
+    if i % 2 == 0:
+        # 4 光电的误差现在统一是 ±100 量纲：
+        #   示教数据可用 -> 归一化；不可用 -> 二值差 ×100（见 cz_error）。
+        # 所以一律用「同电机 + 循迹卡」那一组增益。
+        # 以前没示教时用的是 0.015 那组配原始差值（几百~几千），
+        # 换成二值后量纲变了，必须跟着换参数，否则修正量只有 1.5，车根本不动。
         i = i + 1
     PID_KP = PID_KP_TAB[i]
     PID_KI = PID_KI_TAB[i]
@@ -556,16 +627,26 @@ PID_CZ_LINE = [-1.0, -1.0, -1.0, -1.0]   # 压线光值（示教）；-1 = 没�
 PID_CZ_BG   = [-1.0, -1.0, -1.0, -1.0]   # 底色光值（示教）；-1 = 没学过
 PID_CZ_TOL  = 200                       # 只学了压线时的压线容差（光值单位）
 PID_CZ_LOST = 0.6                       # 归一化脱线阈值：P2/P3 两路都超过它判脱线
+PID_CZ_LOST_N = 3                       # 连续这么多拍才算真脱线（单拍光值抖动不算）
+PID_CZ_BG_TOL = 0.15                    # 判脱线时，实际光值必须离底色不到黑白差的 15%
+PID_CZ_SPAN_REL = 45                    # 某路黑白差不到 4 路中位数的 45% -> 不认这一路
+                                        #   （混用不同款光电 / 安装高度差太多时会这样）
+PID_CZ_MODE = [0]                       # 0 = 归一化连续误差；1 = 二值兜底
+                                        #   （二值时误差只有 -100/0/+100，不能拿去算降速）
+_cz_lost_n = [0]                        # 连续判到脱线的拍数（单拍抖动不算）
 
 # ---- 「让车记住」：从控制器读回「数据测试」扩展场地学习存下的示教值 ----
 #   场地学习学完会写两个东西（断电不丢）：
 #       中点   = sensor.SetLightSensorThreshold(p, (压线 + 底色) / 2)
-#       黑白差 = rcu.SetData(E001 + p - 1, |底色 - 压线|)
+#       黑白差 = rcu.SetData(E011 + p - 1, |底色 - 压线|)
 #   这里把两者合起来还原示教值，重跑程序不用再教一遍。
-#   只读 E001~E004（官方「用户自由存放数据区」，明文）；
+#   只读 E011~E014（官方「用户自由存放数据区」，明文）；
 #   E025 之后是加密的学习值，读了也是密文，别碰。
+#   ★ 为什么从 E001~E004 搬到 E011~E014：E004 让给「轮胎类型」了
+#     （E004 = 1 小轮胎 / 2 大轮胎，和 E005 电机类型、E007 阵列类型同一套用法）。
+#     搬家的代价：升级后要重扫一次场地学习，否则读不到旧数据会退回二值兜底。
 PID_CZ_SAVED     = 1        # 1 = 开机自动读回；0 = 只认程序里的「示教 4光电」
-PID_CZ_SAVE_BASE = 1        # 黑白差起始地址：P1~P4 -> E001~E004
+PID_CZ_SAVE_BASE = 11       # 黑白差起始地址：P1~P4 -> E011~E014
 PID_CZ_SAVE_MIN  = 50       # 黑白差小于这个值视为无效（没学过 / 学废了）
 PID_CZ_LEARN_MIN = 100      # 示教时的最低黑白差：低于它说明车没摆正 / 探头没读到
                             # 填 0 = 关掉这项检查（老行为：示教什么就写什么）
@@ -614,18 +695,41 @@ def cz_load():
     # 从控制器读回「数据测试」扩展场地学习存下的示教值，填进 PID_CZ_LINE / PID_CZ_BG
     #   「初始化」积木会自动调用，所以学过一次之后重跑程序不用再示教。
     #     中点 mid   = sensor.GetLightSensorThreshold(i)
-    #     黑白差 span = rcu.GetData(E001 + i - 1)
+    #     黑白差 span = rcu.GetData(E011 + i - 1)
     #     黑线：压线是低值 -> 压线 = mid - span/2，底色 = mid + span/2
     #     白线：压线是高值 -> 压线 = mid + span/2，底色 = mid - span/2
     #   返回 True = 至少读回一路（巡线会走归一化 + 脱线检测）；False = 控制器里没数据
     if PID_CZ_SAVED != 1:
         return False
+    # ---- 先把 4 路的黑白差都读出来，算一个中位数 ----
+    #   混用不同款光电（BE-1146 老款灵敏度低、BE-1158 改进版灵敏度高）时，
+    #   各路的黑白差能差好几倍。场地学习是按「绝对黑白差」评分的，
+    #   弱的那一路要么被整体判成不合格（旧数据留着不换），
+    #   要么勉强过线、但归一化后动态范围被压得很窄 —— 两种情况都会让
+    #   误差恒定偏一边，车就一直朝一个方向转圈。
+    #   这里用「相对中位数」再筛一遍：明显偏离的那一路直接不认，
+    #   让巡线退回二值（每路用自己控制器里的阈值，混用也不受影响）。
+    spans = [0, 0, 0, 0]
+    valid = []
+    for i in range(1, 5):
+        s = rcu.GetData(PID_CZ_SAVE_BASE + i - 1)
+        if s < PID_CZ_SAVE_MIN or s > PID_CZ_ADC_MAX:
+            continue
+        spans[i - 1] = s
+        valid.append(s)
+    med = 0
+    if len(valid) > 0:
+        valid.sort()
+        med = valid[len(valid) // 2]
+
     got = 0
     for i in range(1, 5):
-        span = rcu.GetData(PID_CZ_SAVE_BASE + i - 1)
-        mid = sensor.GetLightSensorThreshold(i)
-        if span < PID_CZ_SAVE_MIN or span > PID_CZ_ADC_MAX:
+        span = spans[i - 1]
+        if span <= 0:
             continue                     # 没学过 / 学废了：这一路不认
+        if med > 0 and (span * 100 < med * PID_CZ_SPAN_REL or span > med * 220):
+            continue                     # 跟其他路差太多：传感器不是同一款，不认
+        mid = sensor.GetLightSensorThreshold(i)
         if mid <= 0 or mid > PID_CZ_ADC_MAX:
             continue                     # 阈值没写过，不可信
         half = span // 2
@@ -660,7 +764,17 @@ def cz_norm(i):
     span = PID_CZ_BG[i - 1] - PID_CZ_LINE[i - 1]
     if -50 < span < 50:          # 线上线下没差别，示教数据不可信
         return None
-    return (sensor.GetLightSensor(i) - PID_CZ_LINE[i - 1]) / span
+    n = (sensor.GetLightSensor(i) - PID_CZ_LINE[i - 1]) / span
+    # ★ 限幅：混用不同款光电、换了安装高度、或者示教值放久了，
+    #   真实黑白差可能远大于示教值，归一化值会冲到 10 以上。
+    #   那样误差恒定巨大 -> 输出饱和 -> 车一直朝一边转。
+    #   夹在 [-0.5, 2.0]：压线侧允许一点负值（探头略微过冲），
+    #   底色侧最多到 2 倍，最坏也只是「偏得厉害」，不会失控。
+    if n < -0.5:
+        return -0.5
+    if n > 2.0:
+        return 2.0
+    return n
 
 def on_line(i):
     # 第 i 路是否压线
@@ -677,7 +791,13 @@ def on_line(i):
         if line_color() == 1:
             return sensor.GetLightSensor(i) < PID_CZ_LINE[i - 1] + PID_CZ_TOL
         return sensor.GetLightSensor(i) > PID_CZ_LINE[i - 1] - PID_CZ_TOL
-    return sensor.GetLightSensorData(i) == line_color()
+    # 退回官方数字量：GetLightSensorData 返回「光值是否高于阈值」
+    #   ★ 这里以前写的是 == line_color()，极性是反的：
+    #     黑线（line_color=1）压线时读数是低值 -> GetLightSensorData = 0，
+    #     0 == 1 为假 -> 永远判「没压线」。以前没人发现是因为大家都做过场地学习，
+    #     走的是上面 cz_ready() 那一支；现在混用不同款光电时某一路会被剔除，
+    #     这条路就成了主路径，必须改对。
+    return sensor.GetLightSensorData(i) != line_color()
 
 def read_black(i):
     # 第 i 路的黑度：100 = 压得最深，0 = 没压线（只给循迹卡的重心法用）
@@ -771,6 +891,12 @@ def slow_speed(sp, err, derr=0.0):
 #  缓冲期内「不累积分、不算 D」，等车重新咬住主线再恢复正常。
 _junc_quiet = 0
 
+# ---------------- 上一块路口停停在哪种路口上 ----------------
+#  1 左 / 2 右 / 3 T / 0 没有（刚启动、或者上一块带 +冲出）
+#  只用来判断「连着两块选同一种路口」时要不要先把车开出当前路口，
+#  详见 PID_JUNC_LEAVE 那段注释。
+_junc_stop = 0
+
 def junc_quiet_set():
     # 确认路口时调用：开启缓冲期（PID_JUNC_QUIET 个巡线周期）
     global _junc_quiet
@@ -859,6 +985,16 @@ def volt_update():
     mode_refresh()
     enc_rate_init(-1)
 
+def geo_save():
+    # 把几何参数写进控制器，给「数据测试」的「显示角度」用：
+    #   E016 = 轮距 ×10（0.1cm）
+    #   E017 = 轮径 ×10（0.1cm）
+    # 写的是 wheel_d() 的**实际生效值**，所以「E017 手填」和「E004 选表」两条路
+    # 最后都收敛到同一个数 —— 数据测试那边只认 E017 就够了，不用再重复一套选表逻辑。
+    # 「初始化」积木会调一次；写不进去也不影响巡线，所以不报警。
+    rcu.SetData(16, int(PID_WHEEL_B * 10.0 + 0.5))
+    rcu.SetData(PID_WHEEL_D_ADDR, int(wheel_d() * 10.0 + 0.5))
+
 # ---------------- 速度控制（电压补偿 + 限幅 + 写电机） ----------------
 def speed_control(spl, spr):
     # 先乘电压补偿系数再限幅：电池掉压时自动加大功率，实际速度保持恒定
@@ -884,7 +1020,8 @@ def wheel_dist():
 # ---------------- 4 光电：差值巡线（P3 - P2），带 P / I / D 三项 ----------------
 #  示教过 -> 误差归一化到 ±100（cz_normed_ready()），黑白线同号、不用对调左右轮，
 #           增益自动用循迹卡那一组；脱线时沿最后方向满舵找线
-#  没示教 -> 原始光值差（几百~几千），黑白线反号由下方对调左右轮处理（旧行为）
+#  没示教 -> 二值差 ×100（每路用自己控制器里的阈值），量纲同样是 ±100，
+#           所以两种情况下增益和左右轮方向都一致，不需要按线色特判
 _cz_last_err  = 0.0
 _cz_integral  = 0.0
 _cz_first     = True
@@ -898,15 +1035,31 @@ def chai_zhi_reset():
     _cz_first     = True
     _cz_last_sign = 0
     _cz_was_lost  = False
+    _cz_lost_n[0] = 0
 
 def cz_error():
-    # 4 光电巡线误差。示教过 -> (归一化误差 ±100, True)；
-    # 没示教 -> (原始光值差, False)，符号按颜色另行处理
+    # 4 光电巡线误差，量纲统一 ±100（可以直接套「同电机 + 循迹卡」那组增益）
+    #   示教数据可用 -> 归一化连续误差
+    #   示教数据不可用（没学过 / 混用不同款光电被 cz_load 剔掉）-> 二值差
     n3 = cz_norm(3)
     n2 = cz_norm(2)
     if n3 is not None and n2 is not None:
+        PID_CZ_MODE[0] = 0
         return (n3 - n2) * 100.0, True
-    return sensor.GetLightSensor(3) - sensor.GetLightSensor(2), False
+    # ★ 不再退回「原始光值差」。
+    #   混用 BE-1146（灵敏度低）和 BE-1158（改进版）时，两路白底读数本身
+    #   就能差 2000 以上，这个差值跟线在哪毫无关系，是恒定偏差 ->
+    #   PID 输出恒定 -> 车一直朝一个方向转圈，看起来就像「扫不到线」。
+    #   改用二值差：每路用自己控制器里的阈值（场地学习是逐路写的），
+    #   混用也不受影响，方向永远是对的。
+    #   符号约定和归一化一致：P2 压线 = 线在左 = 正。
+    PID_CZ_MODE[0] = 1
+    a = 0
+    if on_line(2):
+        a = a + 1
+    if on_line(3):
+        a = a - 1
+    return (a * 100.0, True)
 
 def cz_sat(i):
     # 第 i 路光值是否贴到量程边界（官方 tuoxianjiance 的脱线口径：e<2 || e>254）
@@ -925,12 +1078,42 @@ def cz_lost():
     n2 = cz_norm(2)
     n3 = cz_norm(3)
     if n2 is not None and n3 is not None:
-        return n2 > PID_CZ_LOST and n3 > PID_CZ_LOST
+        if n2 <= PID_CZ_LOST or n3 <= PID_CZ_LOST:
+            return False
+        # 归一化说两路都离线，还要实际光值确实贴在底色端才认。
+        # ★ 混用不同款光电时，弱的那一路归一化范围会被压窄（比如只到 0.62），
+        #   0.6 的脱线门槛正好落在里面 -> 时不时误判脱线 -> 满舵朝一边转圈。
+        #   加一道实际值复核，宁可漏判（直着跑出去）也不要误判（原地转圈）。
+        return cz_near_bg(2) and cz_near_bg(3)
     a = sensor.GetLightSensor(2)
     b = sensor.GetLightSensor(3)
     if a <= PID_CZ_SAT_LO and b <= PID_CZ_SAT_LO:
         return True
     return a >= PID_CZ_SAT_HI and b >= PID_CZ_SAT_HI
+
+def cz_near_bg(i):
+    # 这一路的实际光值是否真的贴在「底色端」：离底色值不到黑白差的 PID_CZ_BG_TOL
+    #   黑线：底色是高值；白线：底色是低值。
+    #   统一成 (v - 底色) / (底色 - 压线) > -TOL，两种线都适用。
+    line_v = PID_CZ_LINE[i - 1]
+    bg_v = PID_CZ_BG[i - 1]
+    if line_v < 0 or bg_v < 0:
+        return True                  # 没有示教数据就不拦，交给饱和判据
+    span = bg_v - line_v
+    if -50 < span < 50:
+        return True
+    return (sensor.GetLightSensor(i) - bg_v) / span > -PID_CZ_BG_TOL
+
+def cz_lost_confirm():
+    # 连续 PID_CZ_LOST_N 拍才算真脱线。
+    # 单拍光值抖动（反光、线边缘）不该让车立刻满舵甩出去 —— 那正是「转圈」的来源。
+    if cz_lost():
+        _cz_lost_n[0] = _cz_lost_n[0] + 1
+        if _cz_lost_n[0] > 60000:
+            _cz_lost_n[0] = 60000
+    else:
+        _cz_lost_n[0] = 0
+    return _cz_lost_n[0] >= PID_CZ_LOST_N
 
 def chai_zhi_xun_xian_once(su_du):
     # 4 光电差值巡线，跑一个周期
@@ -939,7 +1122,7 @@ def chai_zhi_xun_xian_once(su_du):
     var_wu_cha_zhi, cz_normed = cz_error()
     quiet = junc_quiet_tick()    # 路口缓冲期内：不累积分、不算 D
 
-    if cz_lost():
+    if cz_lost_confirm():
         # ---- 脱线：沿最后一次误差的方向满舵去找线（和循迹卡分支一致）----
         # 4 光电原来没有脱线检测：两路都读到背景时差值趋 0，车会直着跑出去
         if _cz_last_sign > 0:
@@ -978,9 +1161,10 @@ def chai_zhi_xun_xian_once(su_du):
         # 速度自适应：高速时按比例放大修正量（PID_GAIN_SP = 0 时不做任何事）
         var_zhuan_dong_su_du = gain_speed(var_zhuan_dong_su_du, su_du)
 
-        # 限幅：4 光电的误差量纲是几百~几千，Kp 正常只有 0.0x 级。
-        # 万一「设置PID」积木里填了循迹卡那种量级（0.8），修正量会瞬间到上千，
-        # 车直接原地打转。这里统一按 PID_MAX_OUT 封顶，正常参数下根本碰不到。
+        # 限幅：4 光电的误差是 ±100 量纲，和循迹卡一致，Kp 也是 0.8 那一档。
+        # 万一「设置PID」积木里填了个量级不对的值（比如把 Kp 填成 8），
+        # 修正量会瞬间到上千，车直接原地打转。这里统一按 PID_MAX_OUT 封顶，
+        # 正常参数下根本碰不到。
         var_zhuan_dong_su_du = max(-PID_MAX_OUT, min(PID_MAX_OUT, var_zhuan_dong_su_du))
 
         # 记录误差方向，供脱线时决定往哪边满舵找线
@@ -991,22 +1175,24 @@ def chai_zhi_xun_xian_once(su_du):
         now_lost = False
 
     # ---- 输出 ----
-    # 大偏差降速：只对归一化后的 ±100 量纲做（未示教的原始光值差量纲对不上）
-    #   带弯道前馈：误差还在变大（正在进弯）时提前减速
-    if cz_normed:
+    # 大偏差降速：只对「归一化连续误差」做。
+    #   二值兜底时误差只有 -100 / 0 / +100 三档，没有中间值，
+    #   拿它算降速会让速度在全速和最低速之间来回跳（车一顿一顿的）。
+    if cz_normed and PID_CZ_MODE[0] == 0:
         if quiet or _cz_first or _cz_was_lost or now_lost:
             derr = 0.0
         else:
             derr = var_wu_cha_zhi - _cz_last_err
         su_du = slow_speed(su_du, var_wu_cha_zhi, derr)
-    if cz_normed or line_color() == 1:
-        # 归一化误差黑白线同号；黑线原始差值：误差为正表示线在左 -> 左轮减速
-        speed_control(dead_zone(su_du - var_zhuan_dong_su_du),
-                      dead_zone(su_du + var_zhuan_dong_su_du))
-    else:
-        # 白线（未归一化）：压线处光值高，误差符号整体反相 -> 左右轮对调
-        speed_control(dead_zone(su_du + var_zhuan_dong_su_du),
-                      dead_zone(su_du - var_zhuan_dong_su_du))
+    # ---- 输出 ----
+    # ★ 这里只有一种符号约定，不再按线色对调左右轮。
+    #   以前是「没标定 + 白线 -> 对调」，因为那时没标定走的是原始光值差，
+    #   白线压线处光值高、误差整体反相。现在 cz_error() 的兜底改成了
+    #   二值差 ×100（P2 压线 = +100 = 线在左），符号和归一化完全一致，
+    #   白线黑线都一样 —— 那个对调分支已经永远走不到，而且一旦走到就是反的
+    #   （白线会朝线的反方向拐），所以直接删掉。
+    speed_control(dead_zone(su_du - var_zhuan_dong_su_du),
+                  dead_zone(su_du + var_zhuan_dong_su_du))
 
     _cz_last_err = var_wu_cha_zhi
     _cz_first = False
@@ -1127,35 +1313,56 @@ def xunxian_once(speed=None):
 #   虚线段整体偏到一侧时，最外侧虽然压线，但正中心是空的（线段偏出去了），
 #   这时候不是路口。只靠最外侧判据会把虚线误判成路口，车一到虚线就停。
 def junction_detect(jtype):
+    # ★ 短路判定：先看「必须压线」的那一侧，不成立就立刻返回。
+    #   这个函数每个巡线周期都要跑一次，而直道上（99% 的周期）最外侧两路是空的。
+    #   原来的写法不管在哪都要先把左右两侧读满（4 路）再判，
+    #   现在直道上 jtype=1/2/3 都只读 1 路就返回 —— 一拍省 3 次模拟量读取。
+    #   判定结果和原来完全一致，只是把「与」的求值顺序改了。
     n = 7 if use_trace() else 4
     k = PID_JUNC_EDGE
     if k < 1:
         k = 1
     if k > n // 2:
         k = n // 2
-    left = True
-    right = True
-    for i in range(k):
-        if not line_on(i + 1):
-            left = False        # 最左边第 i+1 路没压线
-        if not line_on(n - i):
-            right = False       # 最右边第 i+1 路没压线
-    # 主线是否还在：正中心那一路（7 路取第 4 路，4 路取第 2/3 路）压线。
-    # 真路口 = 横线 + 主线同时存在，主线一定压在阵列正中心；
-    # 虚线段整体偏到一侧时，最外侧虽然压线，但正中心是空的
-    #（线段偏出去了，车正压在段沿上），这时候不是路口。
-    # 只靠最外侧判据会把虚线误判成路口，车一到虚线就停。
-    if n >= 7:
-        mid = line_on(4)
-    else:
-        mid = line_on(2) or line_on(3)
-    if jtype == 1:
-        return left and mid and not right
+    if jtype < 1 or jtype > 3:
+        return False
+    # 第 1 步：要判的那种路口，主侧必须压线
+    if jtype == 1 or jtype == 3:
+        for i in range(k):
+            if not line_on(i + 1):
+                return False        # 最左边第 i+1 路没压线，不可能是左 / T
     if jtype == 2:
-        return right and mid and not left
-    if jtype == 3:
-        return left and right and mid
-    return False
+        for i in range(k):
+            if not line_on(n - i):
+                return False        # 最右边第 i+1 路没压线，不可能是右路口
+    # 第 2 步：主线是否还在。真路口 = 横线 + 主线同时存在，主线一定压在阵列正中心；
+    #   虚线段整体偏到一侧时，最外侧虽然压线，但正中心是空的
+    #  （线段偏出去了，车正压在段沿上），这时候不是路口。
+    #   只靠最外侧判据会把虚线误判成路口，车一到虚线就停。
+    if n >= 7:
+        if not line_on(4):
+            return False
+    else:
+        if not (line_on(2) or line_on(3)):
+            return False
+    # 第 3 步：另一侧。
+    #   ★ 这里的口径是「连续 k 路**都**压线才算这一侧有支线」，
+    #     所以「另一侧没有支线」= 这 k 路里至少有 1 路没压线，
+    #     不是「一路都没压线」—— PID_JUNC_EDGE 改成 2 时两者差别很大。
+    if jtype == 1:
+        for i in range(k):
+            if not line_on(n - i):
+                return True         # 右侧不是全压 -> 只是往左分支
+        return False                # 右侧也全压 -> 是 T
+    if jtype == 2:
+        for i in range(k):
+            if not line_on(i + 1):
+                return True
+        return False
+    for i in range(k):
+        if not line_on(n - i):
+            return False
+    return True
 
 # ---------------- 卡死报警：双短声（官方「滴滴」= 卡住，但不会卡死） ----------------
 def _stall_beep():
@@ -1173,6 +1380,67 @@ def _junc_beep():
     rcu.SetInBeep(1)
     rcu.SetWaitForTime(PID_JUNC_BEEP_T)
     rcu.SetInBeep(0)
+
+def _junc_leave(jtype, speed):
+    # 车正压着 jtype 路口时，先巡线开出去，直到连续 PID_JUNC_LEAVE_HOLD 拍
+    # 都判定「不在这个路口」为止。返回 True = 确实开出去过（调用方要 pid_reset）。
+    #
+    # 解决的就是「连着两块『巡线遇路口停』选同一种路口，同一个路口被消耗两次」：
+    #   第一块停在右路口 -> 车还压在横线上 -> 第二块一进循环路口判定就成立 ->
+    #   攒够 PID_JUNC_HOLD 拍又「停」一次，车几乎没动。
+    #
+    # 先原地确认再开车：单拍噪声（模拟值抖动）不该让车白跑一段。
+    #   ★ 每确认一拍都要先刷新传感器：循迹卡走模拟值时 line_on() 读的是
+    #     trace_refresh() 缓存的那 7 个值，不刷新的话「连续三拍」其实是同一拍
+    #     数据重复判了三次，去抖等于没做。4 光电本来就是现读，不受影响。
+    # 出不去（线太宽 / 传感器一直报压线）就双短声放行，交给后面的正常检测，
+    #   最坏情况退回老行为，不会把比赛卡死在这里。
+    hit = 0
+    for i in range(PID_JUNC_HOLD * 3):
+        if use_trace() and PID_TRACE_ANALOG == 1:
+            trace_refresh()          # 让这一拍的 7 路模拟值是新的
+        if junction_detect(jtype):
+            hit = hit + 1
+            if hit >= PID_JUNC_HOLD:
+                break
+        else:
+            hit = 0
+        rcu.SetWaitForTime(0.01)
+    if hit < PID_JUNC_HOLD:
+        return False
+    gone = 0
+    t0 = time.time()
+    d_last = wheel_dist()
+    t_move = t0
+    guard = 0
+    while True:
+        xunxian_once(speed)
+        guard = guard + 1
+        if junction_detect(jtype):
+            gone = 0            # 还在路口上：重新数
+        else:
+            gone = gone + 1
+            if gone >= PID_JUNC_LEAVE_HOLD:
+                return True     # 连续几拍都不在路口了，算真出来了
+        # 保险丝 1：时间上限（线特别宽 / 传感器一直报压线）
+        if PID_JUNC_LEAVE_MAX > 0 and time.time() - t0 >= PID_JUNC_LEAVE_MAX:
+            _stall_beep()
+            return True
+        # 保险丝 2：真的卡住了（编码值不增长），和走距离 / 巡线用的是同一套口径。
+        #   ★ 不能拿 PID_GO_TIMEOUT 当「时间上限」用 —— 那会把「慢速但正常在走」
+        #     的车也判成卡住。这里必须看编码值有没有前进。
+        if PID_GO_TIMEOUT > 0:
+            d = wheel_dist()
+            if d > d_last + 0.5:
+                d_last = d
+                t_move = time.time()
+            elif time.time() - t_move > PID_GO_TIMEOUT:
+                _stall_beep()
+                return True
+        # 保险丝 3：两个开关都被填成 0 时的硬上限，保证不会死循环
+        if guard > 20000:
+            _stall_beep()
+            return True
 
 # ---------------- 巡线封装 ----------------
 def run_straight_bmz(speed, bmp):
@@ -1220,6 +1488,7 @@ def xunxian_stop_junction(speed, jtype, adjust=0, align=0):
     # 巡线类积木只支持正速度：
     #   倒退巡线时左右轮的修正方向是反的（车尾朝前），PID 会越修越偏。
     #   速度 <= 0 直接返回，避免用户填负数后车乱跑或空转卡死。
+    global _junc_stop
     if speed <= 0:
         return
     # jtype 来自下拉菜单，正常生成的是整数 1~6。
@@ -1238,6 +1507,14 @@ def xunxian_stop_junction(speed, jtype, adjust=0, align=0):
     if jtype > 3:
         out_flag = 1
         jtype = jtype - 3
+    # ---- 连着两块选同一种路口：先把车开出当前路口 ----
+    # 上一块就停在这个路口上（_junc_stop == jtype），而且现在还压着，
+    # 说明这一块要的是「下一个」同类型路口，不是脚下这一个。
+    # 先开出去，效果和用「+冲出」一样；不带这一步的话车会原地再停一次。
+    if PID_JUNC_LEAVE == 1 and _junc_stop == jtype:
+        if _junc_leave(jtype, speed):
+            pid_reset()      # 开出去这段的积分 / D 项不带进正式巡线
+    _junc_stop = 0           # 消费掉，避免影响后面的判断
     # 找到路口立刻退出巡线循环：不再「开过路口区域」，
     # 停点就是压线那一刻的车身位置，横线正中间，不冲过线。
     # PID_JUNC_HOLD：累计命中这么多周期才算真路口。
@@ -1270,6 +1547,7 @@ def xunxian_stop_junction(speed, jtype, adjust=0, align=0):
             elif time.time() - t0 > PID_GO_TIMEOUT:
                 _stall_beep()
                 speed_control(0, 0)
+                _junc_stop = 0      # 卡住了，别让下一块误以为「正停在路口上」
                 return
     # ---- 确认路口的那一拍 ----
     # PID_JUNC_BEEP = 1：立刻停车 + 短鸣一声「滴」。
@@ -1306,6 +1584,14 @@ def xunxian_stop_junction(speed, jtype, adjust=0, align=0):
         run_straight_bmz(speed, adjust)
         speed_control(0, 0)
         rcu.SetWaitForTime(0.1)
+    # ---- 记下「这一块停在哪种路口上」----
+    # 下一块如果又选同一种路口，就知道要先把车开出去（见 PID_JUNC_LEAVE）。
+    #   +冲出 -> 车已经越过路口，记 0，下一块正常找下一个
+    #   不带冲出 -> 记下类型，车正压着这个路口
+    if out_flag == 1:
+        _junc_stop = 0
+    else:
+        _junc_stop = jtype
 
 def xunxian_distance(speed, bmp):
     # 巡线走 bmp 个编码值（bmp 只取绝对值，负数也当正数）
@@ -1675,6 +1961,108 @@ def go_straight(sp, bmp):
     motor.SetMotorStop(2)
     rcu.SetWaitForTime(0.1)
 
+# ---------------- 转角度（开环：只数编码值，不装陀螺仪） ----------------
+#  名字和官方固件的动作函数 turn_angle.c 对齐：官方那版靠 G 参数给轮径轮距，
+#  这里换成 E004（轮胎类型）+ PID_WHEEL_B（轮距），减速律用的还是同一条 ramp()。
+def tire_idx():
+    # E004：2 = 大轮胎「7020」Φ70；1 / 0 / 没填 = 小轮胎「6525」Φ65
+    #   和 E005 / E007 一样是「控制器上填一次、程序不用改」的配置地址
+    if rcu.GetData(PID_TIRE_ADDR) == PID_TIRE_BIG:
+        return 1
+    return 0
+
+def wheel_d():
+    # 当前生效的轮径（cm），两级取值：
+    #   1) E017 有合法值（3.0 ~ 20.0 cm）-> 直接用（换非标轮胎 / 磨薄了只改这一处）
+    #   2) E017 没填或脏数据             -> 按 E004 轮胎类型查 PID_WHEEL_D_TAB
+    # geo_save() 会把这里算出的结果回写 E017，所以「初始化」跑过一次之后
+    # E017 一定是个合法值，「数据测试」读它就行，两边不会再各存一份表。
+    v = rcu.GetData(PID_WHEEL_D_ADDR)
+    if PID_WHEEL_D_MIN <= v <= PID_WHEEL_D_MAX:
+        return v / 10.0
+    return PID_WHEEL_D_TAB[tire_idx()]
+
+def enc_cpr():
+    # 每圈编码值：按 E005 选（白红 / 小型 360，灰红 2048）
+    #   灰红的编码器密 5.7 倍，用错会让转角度差 5.7 倍，所以必须跟着电机类型走
+    mi = motor_idx()
+    if mi < 0 or mi > 2:
+        mi = 0
+    return PID_ENC_CPR_TAB[mi]
+
+def turn_counts(angle, mode):
+    # 车体转角（度）-> 驱动轮要走的编码值
+    #   mode 0 = 双轮转（绕车身中心，半径 B/2）
+    #   mode 1 = 左单轮转（绕右轮，半径 B）
+    #   mode 2 = 右单轮转（绕左轮，半径 B）
+    # 只算绝对值，方向由 turn_angle() 决定
+    a = math.fabs(angle)
+    if a > 180.0:
+        a = 180.0
+    r = PID_WHEEL_B / 2.0
+    if mode == 1 or mode == 2:
+        r = PID_WHEEL_B
+    d = wheel_d()                                        # E017 优先，否则 E004 选表
+    if d <= 0.1 or r <= 0.0:
+        return 0
+    arc = a * math.pi / 180.0 * r                        # 驱动轮要走的弧长 cm
+    n = arc / (math.pi * d) * enc_cpr()                  # 弧长 / 轮周长 = 圈数 -> 编码值
+    n = n * PID_TURN_TRIM
+    if n < 0.0:
+        return 0
+    return int(n + 0.5)
+
+def turn_angle(angle, mode, speed=0):
+    # 「转角度」积木：转到指定角度（-180 ~ +180），正数 = 右转（顺时针，从上往下看）
+    #   mode 0 双轮转：左轮正 / 右轮反，车身绕自己中心转（最常用）
+    #   mode 1 左单轮：只转左轮，车头绕右轮画弧（右转时左轮正转）
+    #   mode 2 右单轮：只转右轮，车头绕左轮画弧（右转时右轮反转）
+    # 开环控制：没有陀螺仪，全靠编码值。所以
+    #   · 地面打滑 / 轮子空转 -> 转不够（垫子软、轮子磨平更明显）
+    #   · 轮径不对 -> 检查 E017（手填的轮径），没填再看 E004（1 小轮胎 / 2 大轮胎）
+    #   · 轮距不对 / 整体偏多偏少 -> 先调 PID_WHEEL_B，再用 PID_TURN_TRIM 整体缩放
+    a = float(angle)
+    if a > 180.0:
+        a = 180.0
+    if a < -180.0:
+        a = -180.0
+    n = turn_counts(a, mode)
+    if n <= 0:
+        return
+    sp = PID_TURN_SP
+    if speed > 0:
+        sp = speed
+    if n < PID_TURN_SLOW:
+        # 短转：速度按「目标编码值」给，别一脚油门冲过头。
+        #   counts/周期 ≈ 速度 × PID_ENC_RATE，按「整段至少 6 个周期」反推速度，
+        #   比直接砍一半更准（10 度和 70 度需要的速度差很多）。
+        sp2 = n / (6.0 * PID_ENC_RATE)
+        if sp2 < sp:
+            sp = sp2
+    if sp < PID_STOP_V:
+        sp = PID_STOP_V               # 再慢就落在死区里，电机不转 -> while 死循环
+    if sp > 100.0:
+        sp = 100.0
+    right = a >= 0
+    if mode == 1:
+        # 左单轮：右转 = 左轮正转；左转 = 左轮反转
+        if right:
+            turn_bmz(sp, 0, n)
+        else:
+            turn_bmz(-sp, 0, n)
+    elif mode == 2:
+        # 右单轮：右转 = 右轮反转；左转 = 右轮正转
+        if right:
+            turn_bmz(0, -sp, n)
+        else:
+            turn_bmz(0, sp, n)
+    else:
+        # 双轮：原地反向转
+        if right:
+            turn_bmz(sp, -sp, n)
+        else:
+            turn_bmz(-sp, sp, n)
+
 def turn_bmz(spl, spr, bmp):
     # 左右轮以不同速度转，任意一轮走满 bmp 个编码值就停
     #   spl / spr 可以填负数（那就是反转），bmp 只取绝对值
@@ -1706,6 +2094,18 @@ def turn_bmz(spl, spr, bmp):
         # 左右轮各自按剩余量减速（ramp 保持原方向；某一轮速度为 0 时会被钳在 0）
         sl = ramp(spl, spl, remain, step)
         sr = ramp(spr, spr, remain, step)
+        # ★ 两轮等速反向（原地转）时强制等幅：
+        #   ramp() 里藏着一次 rate_learn，会改全局 PID_ENC_RATE —— 第二次调用用的
+        #   已经是新值，于是左右两轮会差出「一个周期」的量（实测目标 166 时差 20 个
+        #   编码值）。差一个周期 = 车身多转 5%、还整体平移一厘米，原地转就不「原地」了。
+        #   这里取两边绝对值大的当公共幅值，保证严格对称。
+        #   只在 spl == -spr 时生效，所以「左 50 右 -30」这类正常转弯不受影响。
+        if spl == -spr:
+            m = math.fabs(sl)
+            if math.fabs(sr) > m:
+                m = math.fabs(sr)
+            sl = m if spl > 0 else -m
+            sr = m if spr > 0 else -m
         if sl == spl and sr == spr:
             # 本轮没被减速律改动（还在匀速段）-> 用实测标定「速度1=多少编码值/周期」
             rate_learn(step, max(math.fabs(spl), math.fabs(spr)))
@@ -1736,7 +2136,7 @@ def turn_bmz(spl, spr, bmp):
 # 改巡线颜色 :  set_line_color(0)               # 0 = 白线，1 = 黑线
 #                「初始化 巡线颜色」积木生成的就是这一行
 # 4 光电标定:  正常做法——用「数据测试」扩展的「场地学习」扫一遍（车在黑白线之间
-#                来回移动），它把中点写进传感器阈值、黑白差写进 E001~E004，断电不丢。
+#                来回移动），它把中点写进传感器阈值、黑白差写进 E011~E014，断电不丢。
 #                本扩展的「初始化」会自动调 cz_load() 读回来：
 #                    压线光值 = 中点 -/+ 黑白差/2   （黑线减、白线加）
 #                不想用读回的值：把 PID_CZ_SAVED 改成 0。
@@ -1767,6 +2167,11 @@ def turn_bmz(spl, spr, bmp):
 #                        带 +冲出 时是「先响再冲」，不是冲完才响；
 #                        改成 0 退回老行为（停稳时响 速度×PID_STOP_SETTLE 秒）
 #                短鸣时长 PID_JUNC_BEEP_T，默认 0.06 秒
+#                ★ 连着两块选同一种路口：第二块会先把车开出当前路口，再找下一个。
+#                  不加这一步的话，第一块停在右路口后车还压着横线，第二块一进循环
+#                  就又判成路口、原地再停一次 —— 同一个路口被消耗两次。
+#                  （带「+冲出」没这个问题：它冲过去了。）
+#                  开关 PID_JUNC_LEAVE（默认 1），保险丝 PID_JUNC_LEAVE_MAX 秒。
 # 转到线     :  turn_left_line() / turn_right_line()
 #                两段判定：先到那一路压线 -> 后到那一路压线 -> 停
 #                4 光电通道：左转 P1->P2，右转 P4->P3；循迹卡：左转 ch1->ch4，右转 ch7->ch4
@@ -1776,6 +2181,20 @@ def turn_bmz(spl, spr, bmp):
 #                        = 0 关闭，停在 P2/P3（略偏一点）
 #                转正段转速 PID_TURN_SETTLE_SP(20)，保险丝 PID_TURN_SETTLE_MAX(200)
 #                转弯速度固定 var_zhuan_wan_su_du(40)，要改就改这个变量
+# 转角度     :  turn_angle(90, 0)   正数右转、负数左转，范围 -180 ~ +180
+#                模式 0 双轮转（绕车身中心）/ 1 左单轮转（绕右轮）/ 2 右单轮转（绕左轮）
+#                开环：只数编码值，没有陀螺仪。角度 = 两轮弧长差 / 轮距，
+#                所以要填对轮径（E017 优先，没填再看 E004 轮胎类型）和 PID_WHEEL_B（轮距）：
+#                   双轮 编码值 = θ·B·CPR/(360·D)     单轮 编码值 = θ·B·CPR/(180·D)
+#                CPR 按 E005 自动选（白红/小型 360，灰红 2048；官方文档已核对）
+#                轮径：E004 = 1 小轮胎 JMC-JM-0209「6525」Φ65 / 2 大轮胎 JMC-JM-0242「7020」Φ70
+#                    （型号前两位就是直径 mm；不填按小轮胎算）
+#                轮距：装配尺寸，官方没有 —— 量一下，或者拿官方 move 库当尺子：
+#                    跑 move.SetMoveRunAngle("turnright", 40, 90) 记下 M1 编码值 C_ref，
+#                    再跑 turn_angle(90, 0) 记下 C_ours，
+#                    PID_TURN_TRIM = 原值 × C_ref / C_ours   （README「转角度」章有步骤）
+#                转速 PID_TURN_SP(40)，短转（<300 编码值）按目标自动降速
+#                想看实际转了多少度：用「数据测试」的「显示角度」积木
 # 车身对齐   :  align_line(3)   1=只对左边 2=只对右边 3=两侧都压线
 #                在路口横线上把车身摆正用 3；两侧都不在线上会直接放弃并双短声
 #                转速固定 PID_ALIGN_SP(25)、最大转角 PID_ALIGN_MAX，传 0 就用常量
@@ -1794,7 +2213,13 @@ def turn_bmz(spl, spr, bmp):
 # 脱线饱和兜底 :  PID_CZ_SAT_LO / HI，官方口径「贴量程两端 = 这路没看到线」
 #                循迹卡 0~255 用默认 2 / 254；4 光电若白底会读到量程边界就把 HI 调大
 
-# ============================================================
+
+
+
+
+
+
+
 #  主程序（下面这段就是你在图形界面里拖积木拖出来的部分）
 # ============================================================
 
@@ -1804,21 +2229,26 @@ def turn_bmz(spl, spr, bmp):
 #            因为赋值语句万一落在函数体内就是局部变量，底层读不到；
 #            set_line_color() 改的是 PID_CFG 里的元素，任何作用域都生效。
 #      cz_load()：从控制器读回「数据测试」扩展场地学习存下的标定值
-#            （中点来自传感器阈值，黑白差来自 E001~E004），重跑不用再标。
+#            （中点来自传感器阈值，黑白差来自 E011~E014），重跑不用再标。
 #            必须排在 set_line_color 之后：它要按巡线颜色判断压线是高值还是低值。
 #      volt_update()：读一次电池电压建立补偿基准（每个动作开头还会再读）
+#      geo_save()：把轮距写进 E016、轮径写进 E017（单位都是 0.1cm），
+#            给「数据测试」的「显示角度」用同一套几何参数；
+#            那边只读 E017，不再自己存一份轮径表，换非标轮胎只改一处
 set_line_color(1)
 cz_load()
 volt_update()
+geo_save()
 
 # ---- 4 光电标定（只有用 4 光电阵列时才需要；循迹卡不用标定）----
 #      本扩展不出标定积木，标定统一用「数据测试」扩展的「场地学习」：
-#        1) 车放到场上，4 个探头要能扫到黑白两种颜色
-#        2) 拖入 场地学习 -> 运行 -> 按控制器上键
-#        3) 推着车在白底和线之间来回走两三趟 -> 显示「已记住」响两声
+#        1) 拖入 场地学习 每组扫描 6 秒 -> 运行 -> 按控制器上键
+#        2) 点屏幕上的「扫描 P2 P3」，车压在线上慢慢左右移动
+#        3) 点屏幕回菜单，再点「扫描 P1 P4」，车往左偏一趟再往右偏一趟
+#        4) 两组都显示「扫描成功」+ 两声 -> 按左键退出
 #      场地学习写两个东西（断电不丢）：
 #        中点 (压线+底色)/2 -> 传感器阈值 sensor.SetLightSensorThreshold
-#        黑白差 |底色-压线|  -> E001~E004（P1~P4 各一个）
+#        黑白差 |底色-压线|  -> E011~E014（P1~P4 各一个）
 #      上面的 cz_load() 会自动把两者合成压线光值/底色光值，所以这里不用再写任何东西。
 #      标定之后自动获得：
 #        - on_line() 按光值判压线（不怕数字量极性差异 / 换批次）
@@ -1880,6 +2310,26 @@ go_straight(-50, 800)
 # ---- 转编码值 左轮速度 [50] 右轮速度 [-50] 编码值 [500] ----
 #      任意一轮转满 500 个编码值就停；到点前同样会匀减速，不会过冲
 turn_bmz(50, -50, 500)
+
+# ---- 转角度 [90] 度 模式 [双轮转] ----
+#      正数 = 右转（顺时针，从上往下看），负数 = 左转，范围 -180 ~ +180。
+#      不用陀螺仪，按编码值算：车体转角 = 两轮走过的弧长差 / 轮距。
+#        双轮转 编码值 = θ·B·CPR/(360·D)   两轮各走 θ·B/2
+#        单轮转 编码值 = θ·B·CPR/(180·D)   驱动轮走 θ·B（正好两倍）
+#      三个模式的差别只是「绕哪个点转」：
+#        0 双轮转   -> 绕车身中心，左轮正转 + 右轮反转
+#        1 左单轮转 -> 绕右轮，只有左轮转（右转 = 左轮正转）
+#        2 右单轮转 -> 绕左轮，只有右轮转（右转 = 右轮反转）
+#      要量准 PID_WHEEL_D（轮径）和 PID_WHEEL_B（轮距），量不准就先用
+#      PID_TURN_TRIM 整体缩放（转多了 0.95，转少了 1.05）。
+#      转速 PID_TURN_SP(40)，短转（<300 编码值）自动按目标降速。
+turn_angle(90, 0)
+
+# ---- 左单轮左转 45 度（绕右轮）----
+turn_angle(-45, 1)
+
+# ---- 右单轮右转 30 度（绕左轮）----
+turn_angle(30, 2)
 
 # ---- 车身对齐 [两侧都压线] ----
 #      原地慢转，把车身摆正到线上。走完横线、进下一段之前用它，

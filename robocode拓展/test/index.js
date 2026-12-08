@@ -55,6 +55,19 @@ class TeStQmZxNvRbLhJdWkCpBlock {
         const inPanel = () => panelDepth > 0;
 
         /**
+         * UI_CORE 里的 _UI_SW 是按 E6（240 宽）写的，M6 是 320 宽。
+         * 不替换的话，标题分隔线 / 内容分隔线 / 进度条在 M6 上都短 80px ——
+         * 一条线铺不满屏幕，看起来像画歪了。
+         *
+         * 参数传屏高（240 / 320，字符串或数字都行），屏宽由它推：
+         *   M6 横屏 320x240 -> 屏宽 320
+         *   E6 竖屏 240x320 -> 屏宽 240
+         */
+        const screenW = (sh) => (String(sh) === "240" ? 320 : 240);
+        const uiCore = (sw) =>
+            UI_CORE.replace(/_UI_SW(\s*)=\s*240/, "_UI_SW$1= " + sw);
+
+        /**
          * 场地学习底层 —— 一屏两个按钮，按控制器 E007 自动切换。
          *
          *    E007 = 7  循迹卡 BE-1149
@@ -119,7 +132,7 @@ class TeStQmZxNvRbLhJdWkCpBlock {
 #      灰 次要说明        白 正文
 # ============================================================
 
-_UI_SW      = 240      # 屏宽（E6/E7）。M6 是 320，分隔线短一点不影响阅读
+_UI_SW      = 240      # 屏宽（生成时按设备替换：M6 是 320，E6/E7 是 240）
 _UI_TITLE_H = 26       # 标题栏高度
 _UI_LINE    = 0x4208   # 分隔线：深灰
 _UI_C_TITLE = 0x07FF   # 青
@@ -278,6 +291,391 @@ def _ui_ctext(x, y, w, s, c):
     if xx < x:
         xx = x
     rcu.SetDisplayStringXY(xx, y, s, c, 0x0000, 0)
+`;
+
+        const DRIVE_CORE = `
+# ============================================================
+#  巡线驱动（测量用）—— 由「显示马达编码值」的巡线速度生成
+#
+#  目的只有一个：让车沿赛道跑起来，好读编码值。
+#  所以这里只保留「沿线走」必需的部分，不做路口判断、距离控制、
+#  停车摆正、死区补偿、电压补偿 —— 那些是正式巡线程序的事。
+#
+#  ★ 增益不写死：程序里拖了「PID巡线」扩展的「设置PID Kp Ki Kd」积木，
+#    这里就用你填的那组（连 PID_MAX_OUT 限幅一起拿过来）；
+#    没拖就用它按 E005 + E007 查的默认表。见 _drv_take_pid()。
+#    所以两边跑出来的走线基本一样，测到的编码值可以直接用。
+#
+#  ★ 误差口径也和「PID巡线」完全一致（4 光电同样读 E011~E014 +
+#    控制器逐路阈值，循迹卡同样用 7 路重心法），不用再乘系数。
+#
+#  ★ 脱线处理也一致：连续 3 拍判到两路离线 -> 满舵朝最后一次误差方向
+#    找线（不是停车）。屏幕上的「M1-M2 差值」标签同时变红提醒你这一拍
+#    的数字不是沿线跑出来的。
+# ============================================================
+
+_DRV_PORT     = 1        # 循迹卡插在哪个端口
+_DRV_KP       = 0.8      # 兜底值：程序里没装「PID巡线」扩展时才用
+_DRV_KI       = 0.0
+_DRV_KD       = 1.6
+_DRV_OUT_MAX  = 100.0    # 修正量上限（装了 PID巡线 就换成它的 PID_MAX_OUT）
+_DRV_INT      = 0.0      # 积分累计
+_DRV_I_LIM    = 1000.0   # 积分限幅（和 PID巡线 一致）
+_DRV_PID_OK   = 0        # 1 = 增益是从 PID巡线 那边拿的
+_DRV_ON       = 50       # 循迹卡黑度门槛（和 PID巡线 一致）
+_DRV_CONTRAST = 300      # 循迹卡极差门槛（同上）
+_DRV_WHITE    = 0        # 0 黑线 / 1 白线
+_DRV_MODE     = 0        # 0 未定 / 4 4 光电 / 7 循迹卡
+_DRV_CZ_V     = [-1.0, -1.0, -1.0, -1.0]   # 每路「压线光值」
+_DRV_CZ_S     = [1.0, 1.0, 1.0, 1.0]       # 每路黑白差（带符号）
+_DRV_LAST     = 0.0      # 上一拍误差（脱线时用它决定往哪边找线）
+_DRV_FIRST    = 1        # 首拍不叠加 D，否则误差从 0 跳变会把车拽一下
+_DRV_LOST     = 0        # 本拍是否脱线
+_DRV_LOST_TH  = 0.6      # 归一化脱线门槛（同 PID巡线 的 PID_CZ_LOST）
+_DRV_LOST_N   = 3        # 连续这么多拍才算真脱线（单拍光值抖动不算）
+_DRV_LOST_CNT = 0        # 连续脱线计数
+_DRV_WAS_LOST = 0        # 上一拍是否脱线（刚找回线时跳过 D，否则会被拽一下）
+_DRV_SIGN     = 0        # 最后一次「够大」的误差方向（脱线时往哪边找线）
+_DRV_SIGN_TH  = 3        # 误差超过这个值才记录方向（同 PID巡线 的 PID_SIGN_TH，抗噪）
+_DRV_RAW      = [0, 0, 0, 0, 0, 0, 0, 0]   # 循迹卡 7 路缓存（复用，别每拍新建 list）
+
+
+def _drv_take_pid():
+    # 复用「PID巡线」扩展的增益。
+    #   程序里在前面拖了「设置PID Kp Ki Kd」积木 -> 用的就是你填的那组；
+    #   没拖                                 -> 按 E005 + E007 查它的默认表；
+    #   整个程序都没装 PID巡线 扩展            -> 退回上面的兜底值。
+    #
+    # 为什么要调 apply_param() 而不是直接读 PID_KP：
+    #   PID_KP 模块初始化时是 PID_KP_TAB[0]（0.015），那是「4 光电未归一化」
+    #   的老量纲；只有 apply_param() 才会把 override 或默认表装到它上面。
+    #   直接读会拿到一个量纲完全不对的数，修正量只有 1.5，车根本不动。
+    #
+    # apply_param() 里还有 mode_refresh / enc_rate_init，都是幂等初始化，
+    # 调一次不会有副作用；参数中途不会变，所以只在开始巡线时调一次。
+    global _DRV_KP, _DRV_KI, _DRV_KD, _DRV_OUT_MAX, _DRV_PID_OK
+    try:
+        apply_param()
+        _DRV_KP = PID_KP
+        _DRV_KI = PID_KI
+        _DRV_KD = PID_KD
+        _DRV_PID_OK = 1
+    except:
+        # 没装 PID巡线 / 版本太老没有 apply_param：保持兜底值，照常能跑
+        _DRV_PID_OK = 0
+        return 0
+    # 限幅单独取：万一老版本没有 PID_MAX_OUT，不该把已经拿到的 Kp/Ki/Kd 一起丢掉
+    try:
+        _DRV_OUT_MAX = PID_MAX_OUT
+    except:
+        pass
+    return 1
+
+
+def _drv_detect():
+    # 阵列类型：E007 = 7 循迹卡 / 4 = 4 光电
+    # E007 没记录时看循迹卡能不能读到 12 位模拟值，省得先去设置程序里选一遍
+    global _DRV_MODE
+    if _DRV_MODE != 0:
+        return _DRV_MODE
+    e7 = rcu.GetData(7)
+    if e7 == 7:
+        _DRV_MODE = 7
+        return 7
+    if e7 == 4:
+        _DRV_MODE = 4
+        return 4
+    _DRV_MODE = 4
+    for i in range(1, 8):
+        if trace.GetTraceV2I2C(_DRV_PORT, i) > 0:
+            _DRV_MODE = 7
+            break
+    return _DRV_MODE
+
+
+def _drv_prep():
+    # 4 光电：从 E011~E014（场地学习写的黑白差）+ 控制器逐路阈值还原「压线光值」
+    #   黑线：压线光值 = 阈值 - 黑白差/2      白线：阈值 + 黑白差/2
+    #   和 PID巡线 / 自动整定 用的是同一份数据，所以量纲天然一致
+    # 循迹卡用不到这些，直接返回：省 4 次 E 区读 + 4 次阈值读
+    if _drv_detect() == 7:
+        return
+    for i in range(1, 5):
+        span = rcu.GetData(10 + i)              # E011~E014
+        mid = sensor.GetLightSensorThreshold(i)
+        if span <= 100 or span > 4000 or mid <= 0 or mid > 4095:
+            _DRV_CZ_V[i - 1] = -1.0             # 这一路没有可用数据
+            continue
+        half = span // 2
+        if _DRV_WHITE == 1:
+            _DRV_CZ_V[i - 1] = mid + half
+            _DRV_CZ_S[i - 1] = -float(span)
+        else:
+            _DRV_CZ_V[i - 1] = mid - half
+            _DRV_CZ_S[i - 1] = float(span)
+
+
+def _drv_on(i):
+    # 这一路是否压线（二值）：优先用控制器里的逐路阈值
+    #   阈值没写过才退回官方数字量（它也是按逐路阈值判的）
+    mid = sensor.GetLightSensorThreshold(i)
+    if mid <= 0 or mid > 4095:
+        d = sensor.GetLightSensorData(i)
+        if _DRV_WHITE == 1:
+            return d == 1
+        return d == 0
+    v = sensor.GetLightSensor(i)
+    if _DRV_WHITE == 1:
+        return v >= mid
+    return v < mid
+
+
+def _drv_norm(i):
+    # 归一化：压线 ≈ 0，离线上 ≈ 1（黑白线通用）
+    if _DRV_CZ_V[i - 1] < 0.0:
+        return None
+    n = (sensor.GetLightSensor(i) - _DRV_CZ_V[i - 1]) / _DRV_CZ_S[i - 1]
+    # 限幅：混用不同款光电时真实黑白差可能远大于示教值，
+    # 归一化冲到 10 以上会让误差恒定巨大 -> 满舵 -> 车一直转圈
+    if n < -0.5:
+        return -0.5
+    if n > 2.0:
+        return 2.0
+    return n
+
+
+def _drv_lost_dir():
+    # 脱线：沿上一次的方向满舵找线，别让车直冲出赛道。
+    # ★ 这里不能用 _DRV_LAST：车一离线上，P2/P3 同时读到底色，误差立刻变成 0，
+    #   等 3 拍确认脱线时 _DRV_LAST 早就是 0 了，方向就丢了（车会直着跑出去）。
+    #   所以单独记一个「最后一次够大的误差方向」_DRV_SIGN，脱线期间不被清零。
+    if _DRV_SIGN > 0:
+        return 1.0
+    if _DRV_SIGN < 0:
+        return -1.0
+    return 0.0
+
+
+def _drv_near_bg(i):
+    # 这一路的实际光值是否真的贴在「底色端」（离底色不到黑白差的 15%）
+    #   黑线：底色是高值；白线：底色是低值。
+    #   统一成 (v - 底色) / (底色 - 压线) > -0.15，两种线都适用。
+    #   底色 = 压线光值 + 带符号黑白差
+    if _DRV_CZ_V[i - 1] < 0.0:
+        return True                  # 没有示教数据就不拦
+    span = _DRV_CZ_S[i - 1]
+    if -50.0 < span < 50.0:
+        return True
+    bg_v = _DRV_CZ_V[i - 1] + span
+    return (sensor.GetLightSensor(i) - bg_v) / span > -0.15
+
+
+def _drv_lost_cz():
+    # 4 光电脱线判据（和 PID巡线 的 cz_lost 同口径）
+    #   示教数据可用 -> 归一化：P2/P3 都贴到底色端才算脱线
+    #   没示教       -> 二值：两路同时判不压线
+    n2 = _drv_norm(2)
+    n3 = _drv_norm(3)
+    if n2 is not None and n3 is not None:
+        if n2 <= _DRV_LOST_TH or n3 <= _DRV_LOST_TH:
+            return 0
+        # 归一化说两路都离线，还要实际光值确实贴在底色端才认：
+        #   混用不同款光电时弱的那一路归一化范围会被压窄，
+        #   只看归一化会时不时误判 -> 车满舵朝一边转圈。
+        #   宁可漏判（直着跑出去）也不要误判。
+        if _drv_near_bg(2) and _drv_near_bg(3):
+            return 1
+        return 0
+    if not _drv_on(2) and not _drv_on(3):
+        return 1
+    return 0
+
+
+def _drv_lost_confirm():
+    # 连续 _DRV_LOST_N 拍才算真脱线：
+    #   单拍光值抖动（反光、线边缘）不该让车立刻满舵甩出去
+    global _DRV_LOST_CNT
+    if _drv_lost_cz() == 1:
+        if _DRV_LOST_CNT < 60000:
+            _DRV_LOST_CNT = _DRV_LOST_CNT + 1
+    else:
+        _DRV_LOST_CNT = 0
+    if _DRV_LOST_CNT >= _DRV_LOST_N:
+        return 1
+    return 0
+
+
+def _drv_err_cz():
+    # 4 光电：误差为正 = 线在车左侧（P2 在左边）
+    global _DRV_LOST
+    if _drv_lost_confirm() == 1:
+        _DRV_LOST = 1
+        return _drv_lost_dir() * 100.0
+    _DRV_LOST = 0
+    n2 = _drv_norm(2)
+    n3 = _drv_norm(3)
+    if n2 is not None and n3 is not None:
+        return (n3 - n2) * 100.0
+    # 没有示教数据：退回二值差 ×100（每路用自己阈值，方向永远是对的）
+    p2 = _drv_on(2)
+    p3 = _drv_on(3)
+    if p2 and not p3:
+        return 100.0
+    if p3 and not p2:
+        return -100.0
+    return 0.0
+
+
+def _drv_err_trace():
+    # 循迹卡：7 路重心法，权重 -3 ~ +3（通道 1 在左）
+    #   ★ 这里返回的是「原始」符号（线在左 -> 负），外层 _drv_err() 会取反。
+    #     PID巡线 里符号是在输出端抵消的（左轮 = speed + out），
+    #     这里统一在误差端处理，两边等价但读起来不容易搞错。
+    global _DRV_LOST
+    lo = 4095
+    hi = 0
+    raw = _DRV_RAW
+    for i in range(1, 8):
+        v = trace.GetTraceV2I2C(_DRV_PORT, i)
+        if v < 0:
+            v = 0
+        elif v > 4095:
+            v = 4095
+        raw[i] = v
+        if v < lo:
+            lo = v
+        if v > hi:
+            hi = v
+    span = hi - lo
+    if span < _DRV_CONTRAST:
+        _DRV_LOST = 1
+        return -_drv_lost_dir() * 100.0
+    sv = 0.0
+    sw = 0.0
+    for i in range(1, 8):
+        if _DRV_WHITE == 1:
+            n = (raw[i] - lo) * 100.0 / span
+        else:
+            n = (hi - raw[i]) * 100.0 / span
+        if n < 1.0:
+            n = 1.0
+        elif n > 100.0:
+            n = 100.0
+        if n < _DRV_ON:
+            n = 0.0
+        sv = sv + n
+        sw = sw + n * (i - 4)
+    if sv < 30.0:
+        _DRV_LOST = 1
+        return -_drv_lost_dir() * 100.0
+    _DRV_LOST = 0
+    return sw / sv * 33.0
+
+
+def _drv_err():
+    # 统一成「误差为正 = 线在车左侧」，这样输出端只有一种写法
+    if _drv_detect() == 7:
+        return -_drv_err_trace()
+    return _drv_err_cz()
+
+
+def _drv_clamp(v):
+    if v > 100.0:
+        return 100
+    if v < -100.0:
+        return -100
+    return int(v)
+
+
+def _drv_cfg(white):
+    # 设定线色 + 取增益 + 重算「压线光值」。
+    # ★ 线色必须在函数里改，不能在外面写 _DRV_WHITE = 1 ——
+    #   Python 里函数内赋值只会造一个局部变量，全局的还是 0，
+    #   白线赛道上归一化方向就反了（车朝线的反方向拐）。
+    global _DRV_WHITE
+    if white == 1:
+        _DRV_WHITE = 1
+    else:
+        _DRV_WHITE = 0
+    _drv_take_pid()
+    _drv_prep()
+
+
+def _drv_reset():
+    # 开始巡线前清一次：上一段的积分、D 项、脱线计数都不能带进来
+    global _DRV_LAST, _DRV_FIRST, _DRV_LOST, _DRV_INT
+    global _DRV_LOST_CNT, _DRV_WAS_LOST, _DRV_SIGN
+    _DRV_LAST = 0.0
+    _DRV_FIRST = 1
+    _DRV_LOST = 0
+    _DRV_INT = 0.0
+    _DRV_LOST_CNT = 0
+    _DRV_WAS_LOST = 0
+    _DRV_SIGN = 0
+    _drv_take_pid()      # 每段开始时重取一次，中途改了「设置PID」也能跟上
+    _drv_prep()
+
+
+def _drv_step(spd):
+    # 巡线一拍：算误差 -> PID -> 左右差速
+    #   结构和 PID巡线 的 xunxian_once 一致：同号才累加积分、反号清零、
+    #   首拍和脱线时跳过 D 项、脱线时满舵朝最后一次误差方向找线。
+    #   这样同一组 Kp/Ki/Kd 在两边的表现才一样，测到的编码值才有参考价值。
+    global _DRV_LAST, _DRV_FIRST, _DRV_INT, _DRV_WAS_LOST, _DRV_SIGN
+    e = _drv_err()
+    lost = _DRV_LOST
+
+    if lost == 1:
+        # ---- 脱线：满舵朝最后一次误差方向找线，别让车直冲出赛道 ----
+        #   积分冻结，否则脱线期间会一直往同一个方向累加，找回线时车猛甩
+        out = _drv_lost_dir() * _DRV_OUT_MAX
+    else:
+        if e * _DRV_LAST > 0.0:
+            _DRV_INT = _DRV_INT + e
+            if _DRV_INT > _DRV_I_LIM:
+                _DRV_INT = _DRV_I_LIM
+            elif _DRV_INT < -_DRV_I_LIM:
+                _DRV_INT = -_DRV_I_LIM
+        else:
+            _DRV_INT = 0.0
+
+        # 刚找回线的这一拍也跳过 D：误差从 ±100 跳回正常值，
+        # 这个跳变不是真实的偏差变化率，叠进去车会抖一下
+        if _DRV_FIRST == 1 or _DRV_WAS_LOST == 1:
+            d = 0.0
+        else:
+            d = _DRV_KD * (e - _DRV_LAST)
+
+        out = _DRV_KP * e + _DRV_KI * _DRV_INT + d
+        if out > _DRV_OUT_MAX:
+            out = _DRV_OUT_MAX
+        elif out < -_DRV_OUT_MAX:
+            out = -_DRV_OUT_MAX
+        # 记下方向，供下一拍万一脱线时找线用
+        if e > _DRV_SIGN_TH:
+            _DRV_SIGN = 1
+        elif e < -_DRV_SIGN_TH:
+            _DRV_SIGN = -1
+    # 误差为正（线在左）-> 左轮减速右轮加速 -> 车向左拐
+    motor.SetMotor(1, _drv_clamp(spd - out))
+    motor.SetMotor(2, _drv_clamp(spd + out))
+    if lost == 1:
+        # 脱线这一拍不记误差：找回线时 e*0 不 > 0，积分从 0 重新开始
+        #   （和 PID巡线 一致 —— 它脱线期间 _cz_last_err 也是 0）
+        #   方向不用它记，_DRV_SIGN 已经单独存了
+        _DRV_LAST = 0.0
+    else:
+        _DRV_LAST = e
+    _DRV_FIRST = 0
+    _DRV_WAS_LOST = lost
+    return e
+
+
+def _drv_stop():
+    # 只在「巡线 -> 停止」那一刻调一次。
+    # 平时不要反复 SetMotor(0)，否则手动推车测编码时电机会一直刹着。
+    motor.SetMotor(1, 0)
+    motor.SetMotor(2, 0)
 `;
 
         const SITE_CORE = `
@@ -2093,7 +2491,9 @@ def servo_release(kind):
                     initLines.push(
                         "rcu.SetLCDRectangle2(0, " +
                             Y_BODY_RULE +
-                            ", 238, 1, 1, _UI_LINE)"
+                            ", " +
+                            (screenW(SH) - 2) +
+                            ", 1, 1, _UI_LINE)"
                     );
                     initLines.push('_ui_foot("左键 角度清零", ' + SH + ")");
 
@@ -2101,7 +2501,7 @@ def servo_release(kind):
                         arr.map((l) => "    ".repeat(n) + l).join("\n");
                     const Py = ScratchBlocks.Python;
 
-                    Py.functionNames_["界面工具"] = UI_CORE;
+                    Py.functionNames_["界面工具"] = uiCore(screenW(SH));
 
                     if (inPanel()) {
                         // 面板内：定义「每帧刷新」函数（只画数值，不画标题），
@@ -2146,18 +2546,52 @@ def servo_release(kind):
                     const ind = (arr, n) =>
                         arr.map((l) => "    ".repeat(n) + l).join("\n");
 
+                    // ---- 巡线速度 ----
+                    // 0 = 纯显示（和以前完全一样，连 DRIVE_CORE 都不注入）
+                    // > 0 = 屏幕上多一个「开始巡线」按钮，点了就跑，点屏幕任意处停
+                    let spd = "";
+                    try {
+                        spd = Py.valueToCode(block, "DRV_SPD", 16);
+                    } catch (e) {
+                        spd = "";
+                    }
+                    if (!spd) spd = "0";
+                    const drive = spd !== "0" && spd !== "0.0";
+                    // 面板里即使填了巡线速度也不出按钮（面板自己在轮询触摸，会打架），
+                    // 所以版式按「有没有按钮」算，而不是按「是不是巡线速度」
+                    const btn = drive && !inPanel();
+
+                    // 线色只影响 4 光电的归一化方向（循迹卡重心法黑白通用）
+                    const white =
+                        String(block.getFieldValue("DRV_COLOR") || "0") === "1"
+                            ? "1"
+                            : "0";
+
                     const isM6 =
                         TeStQmZxNvRbLhJdWkCpBlock._detectDevice() === "M6";
                     const SH = isM6 ? 240 : 320;
+                    const SW = isM6 ? 320 : 240;
                     // 单列四行：标签左对齐、数值右对齐到同一列，
                     // 位数从 4 位变 1 位时数字不会左右跳（原来是四个角各一个，中间空一大片）。
-                    const TOP = isM6 ? 40 : 44;
-                    const DY = isM6 ? 30 : 36;
-                    const X_LAB = 12; // 标签
-                    const X_VAL = 148; // 6 位数字右对齐（48px 宽，到 196 结束）
-                    const Y_RULE = isM6 ? 158 : 192; // 四路 / 平均之间的分隔线
-                    const Y_AVG = isM6 ? 166 : 204;
-                    const Y_DIF = isM6 ? 192 : 240;
+                    // 有按钮时行距压紧，把底部让给按钮；纯显示没有按钮，行距放开铺满屏。
+                    const TOP = btn ? (isM6 ? 36 : 40) : isM6 ? 42 : 60;
+                    const DY = btn ? (isM6 ? 22 : 32) : isM6 ? 32 : 44;
+                    const X_LAB = 12; // 标签左对齐
+                    // 数值列：按屏宽取 62%，两种屏上的视觉位置才一致。
+                    //   E6 240 宽 -> 149（和原来的 148 基本一样）
+                    //   M6 320 宽 -> 198（原来写死 148，数字挤在左边、右边空一大片）
+                    // 6 位数字 48px 宽，所以这一列到 X_VAL + 48 结束。
+                    const X_VAL = Math.round(SW * 0.62);
+                    const Y_RULE = btn ? (isM6 ? 124 : 168) : isM6 ? 168 : 224;
+                    const Y_AVG = btn ? (isM6 ? 130 : 176) : isM6 ? 176 : 234;
+                    // 按钮：横贯整屏，左右只留 6px（原来 12px），点击判定和绘制共用这一套坐标。
+                    //   去掉「M1-M2 差值」那一行以后底部空出一行，按钮顺势加高
+                    //   （E6 34 -> 46，M6 26 -> 36），手指按下去更稳。
+                    const BTN_X = 6;
+                    const BTN_W = SW - 12;
+                    const BTN_Y = isM6 ? 160 : 218;
+                    const BTN_H = isM6 ? 36 : 46;
+                    const BTN_TY = BTN_Y + Math.floor((BTN_H - 16) / 2); // 文字垂直居中
 
                     const reset = [
                         "motor.SetMotorCode(1)",
@@ -2182,28 +2616,74 @@ def servo_release(kind):
                         `rcu.SetDisplayStringXY(${X_LAB}, ${Y_AVG}, "M1+M2 平均", _UI_C_HI, 0x0000, 0)`,
                         `rcu.SetDisplayStringXY(${X_VAL}, ${Y_AVG}, _ui_i(${varName}, 6), _UI_C_HI, 0x0000, 0)`,
                     ];
-                    // 差值：直线跑偏时先看这一行，不为 0 就是左右轮不一致
-                    const difDraw = [
-                        `rcu.SetDisplayStringXY(${X_LAB}, ${Y_DIF}, "M1-M2 差值", _UI_C_DIM, 0x0000, 0)`,
-                        `rcu.SetDisplayStringXY(${X_VAL}, ${Y_DIF}, _ui_i(motor.GetMotorCode(1) - motor.GetMotorCode(2), 6), _UI_C_DIM, 0x0000, 0)`,
+                    // 脱线提示：写在标题栏右端。
+                    //   原来是把「差值」那一行的标签变红，但差值这一行本身去掉了
+                    //   （弯道上左右轮天然差得多，读不出「轮子有问题」，
+                    //    而且测编码只看平均值，那一行纯占地方）。
+                    //   现在改成标题栏右上角一个红字「脱线」，跑飞了一眼就能看见。
+                    //   ★ 没脱线时要写 4 个空格把上次的字擦掉 —— 这块屏不会自动清旧字符。
+                    const BADGE_X = SW - 40;
+                    const lostLines = [
+                        "if _DRV_LOST == 1:",
+                        `    rcu.SetDisplayStringXY(${BADGE_X}, 6, "脱线", _UI_C_BAD, 0x0000, 0)`,
+                        "else:",
+                        `    rcu.SetDisplayStringXY(${BADGE_X}, 6, "    ", _UI_C_BAD, 0x0000, 0)`,
                     ];
+
+                    const footTip = btn ? "左键 清零 · 点按钮巡线" : "左键 编码清零";
 
                     const initLines = reset.concat([
                         '_ui_head("马达编码")',
-                        '_ui_foot("左键 编码清零", ' + SH + ")",
-                        "rcu.SetLCDRectangle2(0, " + Y_RULE + ", 238, 1, 1, _UI_LINE)",
+                        `_ui_foot("${footTip}", ` + SH + ")",
+                        "rcu.SetLCDRectangle2(0, " +
+                            Y_RULE +
+                            ", " +
+                            (SW - 2) +
+                            ", 1, 1, _UI_LINE)",
                     ]);
 
-                    Py.functionNames_["界面工具"] = UI_CORE;
+                    Py.functionNames_["界面工具"] = uiCore(SW);
+
+                    // ---- 按钮重绘：开始 / 停止 两种状态 ----
+                    //   标题、底栏、分隔线、按钮一次画全 —— 因为 _ui_head 会清屏，
+                    //   只画按钮的话底栏和分隔线会消失。
+                    //   速度用 str(int(...)) 拼进去，这样积木上填的是变量时
+                    //   屏幕上显示的也是实际数值，而不是变量名。
+                    const btnFn = () => {
+                        Py.functionNames_["马达编码-按钮"] =
+                            "\ndef _mc_btn(on):\n" +
+                            "    if on == 1:\n" +
+                            '        _ui_head("马达编码 · 巡线中")\n' +
+                            `        _ui_foot("左键 清零 · 点屏幕任意处停", ${SH})\n` +
+                            "    else:\n" +
+                            '        _ui_head("马达编码")\n' +
+                            // 没取到「设置PID」的增益时把底栏换成提示：
+                            //   拖了积木却因为扩展没装 / 版本太老没生效，
+                            //   光看车走线是看不出来的（默认增益也能走），
+                            //   写在屏幕上才知道该去补哪一步。
+                            "        if _DRV_PID_OK == 1:\n" +
+                            `            _ui_foot("${footTip}", ${SH})\n` +
+                            "        else:\n" +
+                            `            _ui_foot("默认增益（没装PID巡线）", ${SH})\n` +
+                            `    rcu.SetLCDRectangle2(0, ${Y_RULE}, ${SW - 2}, 1, 1, _UI_LINE)\n` +
+                            "    if on == 1:\n" +
+                            `        _ui_btn(${BTN_X}, ${BTN_Y}, ${BTN_W}, ${BTN_H}, _UI_C_OK)\n` +
+                            `        _ui_ctext(${BTN_X}, ${BTN_TY}, ${BTN_W}, "点屏幕任意处 停止", _UI_C_TXT)\n` +
+                            "    else:\n" +
+                            `        _ui_btn(${BTN_X}, ${BTN_Y}, ${BTN_W}, ${BTN_H}, _UI_C_HI)\n` +
+                            `        _ui_ctext(${BTN_X}, ${BTN_TY}, ${BTN_W}, "开始巡线 速度 " + str(int(${spd})), _UI_C_TXT)\n`;
+                    };
 
                     if (inPanel()) {
                         // 面板内：定义「每帧刷新」函数，初始化 + 注册交给任务体
+                        // ★ 面板本身在轮询触摸，再加巡线会和任务格点击打架，
+                        //   所以面板内忽略巡线速度，只做纯显示。
                         Py.functionNames_["面板-马达编码刷新"] =
                             "\ndef _p_frame_motor_code():\n" +
                             "    if rcu.GetLeftButton():\n" +
                             ind(reset, 2) +
                             "\n    _p_avg = int((motor.GetMotorCode(1) + motor.GetMotorCode(2)) / 2)\n" +
-                            ind(draws.concat(avgDraw("_p_avg"), difDraw), 1) +
+                            ind(draws.concat(avgDraw("_p_avg")), 1) +
                             "\n";
 
                         return (
@@ -2212,16 +2692,82 @@ def servo_release(kind):
                         );
                     }
 
-                    // 面板外：独立死循环显示
+                    if (!drive) {
+                        // 面板外：独立死循环显示（老行为，一个字节都没变）
+                        Py.functionNames_["显示马达编码值"] =
+                            "\ndef show_motor_code():\n" +
+                            ind(initLines, 1) +
+                            "\n    while True:\n" +
+                            "        if rcu.GetLeftButton():\n" +
+                            ind(reset, 3) +
+                            "\n        avg = int((motor.GetMotorCode(1) + motor.GetMotorCode(2)) / 2)\n" +
+                            ind(draws.concat(avgDraw("avg")), 2) +
+                            "\n        rcu.SetWaitForTime(0.1)\n";
+
+                        return `show_motor_code()\r\n`;
+                    }
+
+                    // ---- 带巡线的版本 ----
+                    // 触屏判定：开始只认按钮那一块，停止认屏幕任意位置。
+                    //   为什么要分开：摆车时手容易误碰屏幕，开始必须点准；
+                    //   车已经在跑，手忙脚乱的时候随便点哪都能停才安全。
+                    // 抬手等待：不等待的话一次长按会被连续判成好几次点击。
+                    btnFn();
+                    ScratchBlocks.Python.Import("sensor");
+                    ScratchBlocks.Python.Import("trace");
+                    Py.functionNames_["巡线驱动"] = DRIVE_CORE;
+
+                    // 巡线中每 3 拍刷一次数值，顺带刷标题栏右上角的脱线提示
+                    const frameDraw =
+                        ind(draws.concat(avgDraw("avg")), 3) +
+                        "\n" +
+                        ind(lostLines, 3);
+
                     Py.functionNames_["显示马达编码值"] =
                         "\ndef show_motor_code():\n" +
-                        ind(initLines, 1) +
-                        "\n    while True:\n" +
+                        // 带巡线时静态画面全交给 _mc_btn 画（它会清屏重绘），
+                        // 这里只做一次编码清零，省一遍画了马上被盖掉的绘制
+                        ind(reset, 1) +
+                        `\n    _drv_cfg(${white})\n` +
+                        "\n    _mc_btn(0)\n" +
+                        "    _run = 0\n" +
+                        "    _tick = 0\n" +
+                        "    while True:\n" +
                         "        if rcu.GetLeftButton():\n" +
                         ind(reset, 3) +
-                        "\n        avg = int((motor.GetMotorCode(1) + motor.GetMotorCode(2)) / 2)\n" +
-                        ind(draws.concat(avgDraw("avg"), difDraw), 2) +
-                        "\n        rcu.SetWaitForTime(0.1)\n";
+                        "\n" +
+                        "        if rcu.GetTouchScreen():\n" +
+                        "            _tx = rcu.GetTouchScreenX()\n" +
+                        "            _ty = rcu.GetTouchScreenY()\n" +
+                        "            _n = 0\n" +
+                        "            while rcu.GetTouchScreen() and _n < 40:\n" +
+                        "                rcu.SetWaitForTime(0.05)\n" +
+                        "                _n = _n + 1\n" +
+                        "            if _run == 0:\n" +
+                        `                if ${BTN_X} <= _tx and _tx <= ${BTN_X + BTN_W} and ${BTN_Y} <= _ty and _ty <= ${BTN_Y + BTN_H}:\n` +
+                        ind(reset, 5) +
+                        "\n" +
+                        "                    _drv_reset()\n" +
+                        "                    _run = 1\n" +
+                        "                    _tick = 2\n" + // 下一拍立刻重画数值，不留空白
+                        "                    _mc_btn(1)\n" +
+                        "            else:\n" +
+                        "                _run = 0\n" +
+                        "                _drv_stop()\n" +
+                        "                _tick = 2\n" +
+                        "                _mc_btn(0)\n" +
+                        "        if _run == 1:\n" +
+                        `            _drv_step(${spd})\n` +
+                        "            _tick = _tick + 1\n" +
+                        "            if _tick >= 3:\n" +
+                        "                _tick = 0\n" +
+                        "                avg = int((motor.GetMotorCode(1) + motor.GetMotorCode(2)) / 2)\n" +
+                        frameDraw +
+                        "\n            rcu.SetWaitForTime(0.02)\n" +
+                        "        else:\n" +
+                        "            avg = int((motor.GetMotorCode(1) + motor.GetMotorCode(2)) / 2)\n" +
+                        ind(draws.concat(avgDraw("avg")), 3) +
+                        "\n            rcu.SetWaitForTime(0.1)\n";
 
                     return `show_motor_code()\r\n`;
                 },
@@ -2471,7 +3017,7 @@ def servo_release(kind):
                             ? "240"
                             : "320";
 
-                    Py.functionNames_["界面工具"] = UI_CORE;
+                    Py.functionNames_["界面工具"] = uiCore(screenW(sh));
                     Py.functionNames_["场地学习"] = SITE_CORE;
 
                     // 模式不再由积木选：site_panel 内部读 E007，
@@ -2525,7 +3071,7 @@ def servo_release(kind):
                     // 面板里跑：结果停在屏幕上等你看完再返回
                     const hold = inPanel() ? "1" : "0";
 
-                    Py.functionNames_["界面工具"] = UI_CORE;
+                    Py.functionNames_["界面工具"] = uiCore(screenW(sh));
                     Py.functionNames_["自动整定PID"] = TUNE_CORE;
 
                     return (
@@ -2693,7 +3239,21 @@ def servo_release(kind):
                 {
                     opcode: "block_MtKpWnQeRbXyZvLhJsDf",
                     blockType: "command",
-                    text: "显示马达编码值",
+                    // 巡线速度填 0 = 只看编码（老用法）；填 20~100 = 屏幕上
+                    // 多一个「开始巡线」按钮，点了车沿线跑，点屏幕任意处停，
+                    // 停下后编码值就停在那一段，直接读数。
+                    text: "显示马达编码值 巡线速度 [DRV_SPD] 线色 [DRV_COLOR]",
+                    arguments: {
+                        DRV_SPD: {
+                            type: ArgumentType.NUMBER,
+                            defaultValue: "0",
+                        },
+                        DRV_COLOR: {
+                            type: ArgumentType.STRING,
+                            menu: "menu_tune_color",
+                            defaultValue: "0",
+                        },
+                    },
                 },
                 {
                     opcode: "block_SiteLearnQzXvBnMkLpRt",

@@ -678,6 +678,714 @@ def _drv_stop():
     motor.SetMotor(2, 0)
 `;
 
+        /**
+         * 动作记录底层 —— 「动作记录」积木生成。
+         *
+         * E008 == 23 才启用；其他值积木立刻返回，不画屏、不读传感器，
+         * 等于这个积木不存在 —— 比赛时只改控制器一个地址就能关掉调试。
+         *
+         * 流程：每做完一步动作点「记录动作」存一条 -> 程序继续跑下一步 ->
+         *       全部跑完点「完成」-> 清屏按顺序列出 序号 + 动作 + 数据。
+         *
+         * ★ 为什么编码 / 转角不用自己算「这一步走了多少」：
+         *   PID巡线 的「走距离 / 转角度 / 巡线」积木在开头都会
+         *   motor.SetMotorCode(1/2) 清零，动作做完读到的就是这一步的量。
+         *   用「设置马达」自己拼的动作不会清零，读到的是累计值 ——
+         *   也能看，只是数字会一直累加（第 5 步包含前 4 步）。
+         *
+         * ★ 类型自动判断，只决定汇总页显示哪个数，三个量都存着：
+         *     舵机角度变过 -> 舵机
+         *     |转角| >= 3°  -> 转角
+         *     编码 != 0     -> 编码
+         *   三个都没变就不占一条（防止误触把空记录塞进去）。
+         */
+        const REC_CORE = `
+# ============================================================
+#  动作记录 —— 由「数据测试」扩展自动生成
+#
+#  E008 == 23 启用，其他值直接返回（不画屏、不占时间）。
+#
+#  记录界面：五行实时数据 + 两个按钮
+#     点某一行  = 追加一条该类型的记录，记完立刻返回让程序继续跑下一步
+#     「重试并替换」= 用上一条的类型重新采样、替换最后一条
+#                    （动作做歪了重跑一遍再点它，汇总里不会留一条错的）
+#     「完成」  = 清屏按顺序列出全部记录
+#     五行：编码 / 双轮转角 / 左轮转角 / 右轮转角 / 舵机
+#     ★ 最后记录的那一行点亮、其余压暗 —— 「重试并替换」换的就是点亮那一行，
+#       不用再记类型，一眼就知道按钮会改哪一项
+#
+#  汇总界面：逐条列出 + 底部按钮
+#     点某一条 = 选中（变红），再点同一条 = 删除
+#     「回放全部」= 从第一条到最后一条依次执行一遍（左键随时停）
+#     「返回记录」回记录界面（左键也行）
+#     超过一屏时底部变成「上页 / 下页 / 回放 / 返回」四个按钮
+#
+#  ★ 转角为什么分三种：和 PID巡线「转角度」积木的 mode 参数一一对应
+#     mode 0 双轮   两轮反向，车身绕自己中心转，半径 轮距/2
+#     mode 1 左单轮 只转左轮，绕右轮画弧，半径 轮距
+#     mode 2 右单轮 只转右轮，绕左轮画弧，半径 轮距
+#     三者「编码 -> 角度」的换算差一个系数，混着记会差 2 倍。
+#     公式和 turn_counts() 反推一致：
+#       双轮 = (L - R) * k    左轮 = L * k    右轮 = -R * k
+#       k = 180 * 轮径 / (每圈编码 * 轮距)
+# ============================================================
+
+_AR_KIND = []        # 每条的类型：0 编码 / 1 双轮 / 2 左轮 / 3 右轮 / 4 舵机
+_AR_VAL  = []        # 对应的数值
+_AR_NAME = ["编码", "双轮转角", "左轮转角", "右轮转角", "舵机"]
+_AR_PORT = 1         # 舵机端口（积木上选，0 = 不记）
+_AR_PAGE = 0         # 汇总页当前页
+_AR_LAST = -1        # 最后一次记录的类型：记录页点亮这一行、压暗其余
+_AR_SEL  = -1        # 汇总页选中的条目（全局序号，-1 = 没选）
+_AR_PANEL = 0        # 1 = 在任务面板的格子里跑（看完汇总直接回面板）
+_AR_K    = 0.0       # 编码 -> 角度系数，进界面时算一次（见 _ar_k 的缓存）
+_AR_DIM  = 0x4208    # 比 _UI_C_DIM 更暗一档：没选中的那几行用它
+
+
+def _ar_enc():
+    # 这一步的编码量：两轮绝对值的平均（倒着走也记正数）
+    a = motor.GetMotorCode(1)
+    b = motor.GetMotorCode(2)
+    if a < 0:
+        a = -a
+    if b < 0:
+        b = -b
+    return int((a + b) / 2)
+
+
+def _ar_k():
+    # 编码 -> 角度 的系数，和 PID巡线 的 turn_counts() 反推是同一个式子
+    #   k = 180 * 轮径 / (每圈编码 * 轮距)
+    #
+    # ★ 带缓存：记录页每帧要画双轮 / 左轮 / 右轮三个转角，每个都要 k，
+    #   不缓存就是每帧 3 次 _ui_geo()（每次 3 个 rcu.GetData + E005）
+    #   = 每帧 9 次读、10 帧/秒 90 次。算一次存起来就够了。
+    #   进 record_actions 时清成 0，所以换了轮胎重跑程序就能生效。
+    global _AR_K
+    if _AR_K > 0.0:
+        return _AR_K
+    d, b = _ui_geo()
+    mi = 0
+    m = rcu.GetData(5)
+    if m == 2:
+        mi = 1
+    elif m == 3:
+        mi = 2
+    _AR_K = 180.0 * d / (_UI_CPR_TAB[mi] * b)
+    return _AR_K
+
+
+def _ar_body_deg():
+    # 车体转角 = (左 - 右) * k，和 _ui_body_deg() 同一个式子，
+    # 但走缓存的 k，不每帧重读 E017 / E016 / E005
+    return (motor.GetMotorCode(1) - motor.GetMotorCode(2)) * _ar_k()
+
+
+def _ar_deg_left():
+    # 左单轮转：只转左轮，车头绕右轮画弧，半径 = 轮距
+    return motor.GetMotorCode(1) * _ar_k()
+
+
+def _ar_deg_right():
+    # 右单轮转：只转右轮。右轮正转 = 车头左转，所以取负号，
+    # 这样三种转角都是「正 = 右转」，和「转角度」积木同号
+    return -motor.GetMotorCode(2) * _ar_k()
+
+
+def _ar_svo():
+    # 数字舵机当前角度；端口填 0 或读失败都返回 -999
+    if _AR_PORT <= 0:
+        return -999.0
+    try:
+        return float(servo.GetMagneticServoDegree(_AR_PORT))
+    except:
+        return -999.0
+
+
+def _ar_take(k, redo):
+    # 记一条，k = 0 编码 / 1 双轮 / 2 左轮 / 3 右轮 / 4 舵机
+    #   redo = 0 追加一条（点数据行）
+    #   redo = 1 替换最后一条（点「重试并替换」，动作做歪了重跑一遍再记）
+    #          ★ 重试时沿用上一条的类型：动作重跑一次还是同一个动作，
+    #            类型不该变；这样汇总页里不会出现「错的旧值 + 新的对值」两条。
+    #          ★ 一条都还没记过时没有「上一步」可换，调用方会先拦住并提示。
+    #   返回 1 = 记到了，-1 = 舵机读不到，0 = 其它失败
+    global _AR_LAST
+    n = len(_AR_KIND)
+    if redo == 1 and n > 0:
+        k = _AR_KIND[n - 1]
+    else:
+        redo = 0
+    if k == 0:
+        v = float(_ar_enc())
+    elif k == 1:
+        v = _ar_body_deg()
+    elif k == 2:
+        v = _ar_deg_left()
+    elif k == 3:
+        v = _ar_deg_right()
+    else:
+        v = _ar_svo()
+        if v < -900.0:
+            return -1
+    if redo == 1:
+        _AR_VAL[n - 1] = v
+    else:
+        _AR_KIND.append(k)
+        _AR_VAL.append(v)
+    _AR_LAST = k
+    return 1
+
+
+def _ar_line(i):
+    # 一条记录的显示文字（不含序号）
+    k = _AR_KIND[i]
+    if k == 0:
+        return "编码 " + _ui_i(_AR_VAL[i], 5)
+    if k == 4:
+        return "舵机 " + _ui_i(_AR_VAL[i], 3) + "°"
+    return _AR_NAME[k] + " " + _ui_s1(_AR_VAL[i]) + "°"
+
+
+# ============================================================
+#  回放 —— 把记录下来的条目从上到下依次执行一遍
+#
+#  ★ 为什么自己写走/转，不调「PID巡线」的 go_dist / turn_angle：
+#    那两个函数只在拖了巡线积木时才会被注入到程序里。只拖「动作记录」
+#    的人一按回放就 NameError。这里自带一套编码闭环，自包含。
+#    换算用的还是同一套几何（_ui_geo 读 E017/E016，_UI_CPR_TAB 按 E005），
+#    所以角度和巡线扩展的 turn_counts() 是同一个数。
+# ============================================================
+
+_AR_SPD = 50         # 回放速度（记录里没存速度，统一用这个）
+# 单步超时（秒）：打滑 / 顶住不动时编码不涨，不能死等。
+#   ★ 不能写死一个常数：走 5000 编码（两米多）本来就要十几秒，
+#     固定 8 秒会在半路被掐断，车停在赛道中间。
+#     所以按「基准 + 编码量 / 最慢速度」算：200 编码/秒 是很保守的估计，
+#     实际车跑得比它快，正常走线不会碰到这个上限。
+_AR_TO   = 3.0
+_AR_RATE = 200.0
+
+
+def _ar_counts(deg, mode):
+    # 车体转角（度）-> 驱动轮要走的编码值
+    #   和 turn_counts() 反推一致：双轮转半径 轮距/2，单轮转半径 轮距
+    k = _ar_k()
+    if k <= 0.0:
+        return 0
+    a = deg
+    if a < 0.0:
+        a = -a
+    if a > 180.0:
+        a = 180.0
+    if mode == 0:
+        return a / (2.0 * k)
+    return a / k
+
+
+def _ar_walk(cnt, spd):
+    # 直线走 cnt 个编码（正数 = 前进），两轮同速闭环
+    #   剩得少就减速，否则惯性冲过头 —— 走 1500 冲成 1560 就白记了
+    if cnt <= 0:
+        return 0
+    motor.SetMotorCode(1)
+    motor.SetMotorCode(2)
+    tmax = _AR_TO + cnt / _AR_RATE
+    t = 0.0
+    while True:
+        a = motor.GetMotorCode(1)
+        b = motor.GetMotorCode(2)
+        if a < 0:
+            a = -a
+        if b < 0:
+            b = -b
+        left = cnt - (a + b) // 2
+        if left <= 0:
+            break
+        s = spd
+        if left < 100:
+            s = spd * left // 100
+            if s < 15:
+                s = 15
+        motor.SetMotor(1, s)
+        motor.SetMotor(2, s)
+        rcu.SetWaitForTime(0.01)
+        t = t + 0.01
+        if t > tmax:
+            break
+        if rcu.GetLeftButton():
+            break
+    motor.SetMotor(1, 0)
+    motor.SetMotor(2, 0)
+    return 1
+
+
+def _ar_turn(deg, mode, spd):
+    # 按模式闭环转 deg 度（正 = 右转），和「转角度」积木同号同几何
+    #   mode 0 双轮   左轮正 / 右轮反
+    #   mode 1 左单轮 只转左轮
+    #   mode 2 右单轮 只转右轮（右轮反转才是右转）
+    n = _ar_counts(deg, mode)
+    if n < 0.5:
+        return 0
+    n = int(n + 0.5)
+    if n <= 0:
+        return 0
+    sgn = 1
+    if deg < 0.0:
+        sgn = -1
+    target = n * sgn
+    motor.SetMotorCode(1)
+    motor.SetMotorCode(2)
+    tmax = _AR_TO + n / _AR_RATE
+    t = 0.0
+    while True:
+        if mode == 0:
+            done = (motor.GetMotorCode(1) - motor.GetMotorCode(2)) // 2
+        elif mode == 1:
+            done = motor.GetMotorCode(1)
+        else:
+            done = -motor.GetMotorCode(2)
+        left = target - done
+        # left 和 sgn 同号才继续转；冲过头（异号）就停
+        if left * sgn <= 0:
+            break
+        rem = left * sgn
+        s = spd
+        if rem < 80:
+            s = spd * rem // 80
+            if s < 12:
+                s = 12
+        if mode == 0:
+            motor.SetMotor(1, s * sgn)
+            motor.SetMotor(2, -s * sgn)
+        elif mode == 1:
+            motor.SetMotor(1, s * sgn)
+            motor.SetMotor(2, 0)
+        else:
+            motor.SetMotor(1, 0)
+            motor.SetMotor(2, -s * sgn)
+        rcu.SetWaitForTime(0.01)
+        t = t + 0.01
+        if t > tmax:
+            break
+        if rcu.GetLeftButton():
+            break
+    motor.SetMotor(1, 0)
+    motor.SetMotor(2, 0)
+    return 1
+
+
+def _ar_servo(deg):
+    # 数字舵机转到 deg（回放用）
+    #   只发数字舵机的指令：模拟舵机（180 度 / 小型）没有位置反馈，
+    #   记的时候本来就记不到，汇总里也不会有舵机条目
+    if _AR_PORT <= 0:
+        return 0
+    try:
+        servo.SetMagneticServoDegreeSpeed(_AR_PORT, int(deg), 40)
+    except:
+        return 0
+    t = 0.0
+    while t < 1.5:
+        rcu.SetWaitForTime(0.05)
+        t = t + 0.05
+        try:
+            cur = servo.GetMagneticServoDegree(_AR_PORT)
+        except:
+            break
+        if cur < -900.0:
+            break
+        d = cur - deg
+        if d < 0:
+            d = -d
+        if d <= 2.0:
+            break
+        if rcu.GetLeftButton():
+            break
+    return 1
+
+
+def _ar_play(sh):
+    # 从第一条到最后一条依次执行。左键随时停，每步之间停 0.15 秒
+    n = len(_AR_KIND)
+    if n == 0:
+        return 0
+    i = 0
+    while i < n:
+        k = _AR_KIND[i]
+        v = _AR_VAL[i]
+        _ui_head("回放中")
+        rcu.SetDisplayStringXY(12, 36, "第 " + str(i + 1) + " / " + str(n) + " 条", _UI_C_DIM, 0x0000, 0)
+        rcu.SetDisplayStringXY(12, 58, _ar_line(i), _UI_C_TXT, 0x0000, 0)
+        _ui_bar(84, i * 100 // n, sh)
+        _ui_foot("左键 停止回放", sh)
+        if k == 0:
+            _ar_walk(int(v), _AR_SPD)
+        elif k == 1:
+            _ar_turn(v, 0, _AR_SPD)
+        elif k == 2:
+            _ar_turn(v, 1, _AR_SPD)
+        elif k == 3:
+            _ar_turn(v, 2, _AR_SPD)
+        else:
+            _ar_servo(v)
+        if rcu.GetLeftButton():
+            break
+        rcu.SetWaitForTime(0.15)
+        i = i + 1
+    # 收尾：停在屏幕上让人看清是跑完了还是被停掉了
+    _ui_head("回放结束")
+    if i >= n:
+        _ui_bar(84, 100, sh)
+        rcu.SetDisplayStringXY(12, 40, "完成 共 " + str(n) + " 步", _UI_C_OK, 0x0000, 0)
+    else:
+        _ui_bar(84, i * 100 // n, sh)
+        rcu.SetDisplayStringXY(12, 40, "已停止 第 " + str(i + 1) + " 步", _UI_C_BAD, 0x0000, 0)
+    _ui_foot("稍候自动回汇总", sh)
+    rcu.SetWaitForTime(1.2)
+    return 1
+
+
+def _ar_list(sh):
+    # 汇总页：清屏 -> 标题 -> 按顺序逐条列出
+    #   点某一条 = 选中（整行变红），再点同一条 = 删除它
+    #   底部「返回记录」回记录界面（左键也行，还能接着记，不清空）
+    #   超过一屏时底部变成「上页 / 下页 / 返回」三个按钮
+    #
+    #   ★ 删除为什么要「点两次」：这块屏小、手指粗，一下删掉就找不回来了，
+    #     只能重跑那段动作。点第一次只是选中，点空白处能取消。
+    global _AR_PAGE, _AR_SEL, _AR_LAST
+    sw = _UI_SW
+    # 列表区 / 按钮区：E6 一屏 9 条，M6 一屏 5 条（M6 屏矮，还得留按钮）
+    if sh <= 240:
+        per = 5
+        LY = 32
+        DY = 22
+        BY = 154
+        BH = 34
+    else:
+        per = 9
+        LY = 34
+        DY = 22
+        BY = 240
+        BH = 36
+    BW = sw - 24
+    # 按钮宽度：1 页时两个（回放全部 / 返回记录），多页时四个（上页 下页 回放 返回）
+    BW2 = (BW - 6) // 2
+    BW4 = (BW - 18) // 4
+
+    while True:
+        n = len(_AR_KIND)
+        pages = (n + per - 1) // per
+        if pages < 1:
+            pages = 1
+        if _AR_PAGE >= pages:
+            _AR_PAGE = pages - 1
+        if _AR_PAGE < 0:
+            _AR_PAGE = 0
+        if _AR_SEL >= n:
+            _AR_SEL = -1
+
+        _ui_head("动作记录 共 " + str(n) + " 步")
+        # 页码放标题栏右侧（底栏要留给「点条目选中 / 再点删除」的提示）
+        if pages > 1:
+            rcu.SetDisplayStringXY(sw - 56, 6, str(_AR_PAGE + 1) + "/" + str(pages), _UI_C_HI, 0x0000, 0)
+        if n == 0:
+            rcu.SetDisplayStringXY(12, LY, "还没有记录", _UI_C_DIM, 0x0000, 0)
+        y = LY
+        i = _AR_PAGE * per
+        while i < n and i < (_AR_PAGE + 1) * per:
+            # 选中的那条整行变红 = 再点一次就删
+            if i == _AR_SEL:
+                c = _UI_C_BAD
+            else:
+                c = _UI_C_TXT
+            rcu.SetDisplayStringXY(12, y, str(i + 1) + " " + _ar_line(i), c, 0x0000, 0)
+            y = y + DY
+            i = i + 1
+
+        if pages > 1:
+            _ui_btn(12, BY, BW4, BH, 0x18C3)
+            _ui_ctext(12, BY + (BH - 16) // 2, BW4, "上页", _UI_C_TXT)
+            _ui_btn(12 + BW4 + 6, BY, BW4, BH, 0x18C3)
+            _ui_ctext(12 + BW4 + 6, BY + (BH - 16) // 2, BW4, "下页", _UI_C_TXT)
+            _ui_btn(12 + 2 * (BW4 + 6), BY, BW4, BH, _UI_C_OK)
+            _ui_ctext(12 + 2 * (BW4 + 6), BY + (BH - 16) // 2, BW4, "回放", _UI_C_TXT)
+            _ui_btn(12 + 3 * (BW4 + 6), BY, BW4, BH, 0x18C3)
+            _ui_ctext(12 + 3 * (BW4 + 6), BY + (BH - 16) // 2, BW4, "返回", _UI_C_TXT)
+        else:
+            # 一条都没有时「回放全部」画成不可用（按了也没东西可放）
+            if n == 0:
+                _ui_btn(12, BY, BW2, BH, 0x2104)
+                _ui_ctext(12, BY + (BH - 16) // 2, BW2, "回放全部", _UI_C_DIM)
+            else:
+                _ui_btn(12, BY, BW2, BH, _UI_C_OK)
+                _ui_ctext(12, BY + (BH - 16) // 2, BW2, "回放全部", _UI_C_TXT)
+            _ui_btn(12 + BW2 + 6, BY, BW2, BH, 0x18C3)
+            _ui_ctext(12 + BW2 + 6, BY + (BH - 16) // 2, BW2, "返回记录", _UI_C_TXT)
+
+        if _AR_SEL >= 0:
+            _ui_foot("再点一次删除 · 点空白取消", sh)
+        else:
+            _ui_foot("点条目选中 · 左键返回", sh)
+
+        if rcu.GetLeftButton():
+            # 等抬手再返回：否则回到记录页时手指还没松，
+            # 记录页顶部的「左键跳过」会立刻把这一步跳掉
+            m = 0
+            while rcu.GetLeftButton() and m < 20:
+                rcu.SetWaitForTime(0.05)
+                m = m + 1
+            _AR_SEL = -1
+            return
+        if rcu.GetTouchScreen():
+            tx = rcu.GetTouchScreenX()
+            ty = rcu.GetTouchScreenY()
+            m = 0
+            while rcu.GetTouchScreen() and m < 40:
+                rcu.SetWaitForTime(0.05)
+                m = m + 1
+            if BY <= ty and ty <= BY + BH:
+                # 底部按钮
+                if pages > 1:
+                    if tx < 12 + BW4 + 6:
+                        _AR_PAGE = _AR_PAGE - 1
+                        if _AR_PAGE < 0:
+                            _AR_PAGE = pages - 1
+                        _AR_SEL = -1
+                    elif tx < 12 + 2 * (BW4 + 6):
+                        _AR_PAGE = _AR_PAGE + 1
+                        if _AR_PAGE >= pages:
+                            _AR_PAGE = 0
+                        _AR_SEL = -1
+                    elif tx < 12 + 3 * (BW4 + 6):
+                        # 回放：从第一条到最后一条依次执行
+                        _AR_SEL = -1
+                        _ar_play(sh)
+                    else:
+                        _AR_SEL = -1
+                        return
+                else:
+                    if tx < 12 + BW2 + 6:
+                        _AR_SEL = -1
+                        if len(_AR_KIND) == 0:
+                            # 按钮是暗的，但手指还是可能点到：给个明确提示
+                            rcu.SetLCDRectangle2(0, sh - 30, sw - 2, 30, 1, 0x0000)
+                            rcu.SetDisplayStringXY(8, sh - 22, "还没有记录可回放", _UI_C_BAD, 0x0000, 0)
+                            rcu.SetWaitForTime(1.0)
+                        else:
+                            _ar_play(sh)
+                    else:
+                        _AR_SEL = -1
+                        return
+            elif LY <= ty and ty < LY + per * DY:
+                # 列表区：第一次选中，第二次删除
+                i = _AR_PAGE * per + (ty - LY) // DY
+                if i < n:
+                    if _AR_SEL == i:
+                        _AR_KIND.pop(i)
+                        _AR_VAL.pop(i)
+                        _AR_SEL = -1
+                        # ★ 删掉的是最后一条时，「重试并替换」换的对象变了，
+                        #   记录页点亮的那一行也得跟着换。不同步的话会出现
+                        #   「界面亮着双轮、按下去改的是编码」这种误导。
+                        if len(_AR_KIND) == 0:
+                            _AR_LAST = -1
+                        else:
+                            _AR_LAST = _AR_KIND[len(_AR_KIND) - 1]
+                        # 临时提示：底栏整块盖掉再写，否则会和提示叠字
+                        rcu.SetLCDRectangle2(0, sh - 30, sw - 2, 30, 1, 0x0000)
+                        rcu.SetDisplayStringXY(8, sh - 22, "已删 第 " + str(i + 1) + " 条", _UI_C_BAD, 0x0000, 0)
+                        rcu.SetWaitForTime(0.6)
+                    else:
+                        _AR_SEL = i
+                else:
+                    _AR_SEL = -1
+            else:
+                _AR_SEL = -1
+        rcu.SetWaitForTime(0.1)
+
+
+def record_actions(port, sh, panel=0):
+    # 积木入口。E008 != 23 时什么都不做（连屏幕都不碰）
+    #
+    #   panel = 1 表示这个积木在任务面板的格子里：
+    #     面板点完格子是「阻塞调用任务函数」的，执行期间面板不画屏、不轮询触摸，
+    #     所以这里再开一套触摸界面不会打架。panel 只影响一件事 ——
+    #     点「完成」看完汇总之后是回面板（1）还是回记录界面（0）。
+    global _AR_PORT, _AR_PAGE, _AR_SEL, _AR_PANEL, _AR_K
+    if rcu.GetData(8) != 23:
+        return 0
+
+    _AR_PORT = int(port)
+    _AR_PAGE = 0
+    _AR_SEL = -1
+    _AR_PANEL = int(panel)
+    _AR_K = 0.0        # 清掉几何缓存：每次进界面重读一次 E017/E016/E005
+
+    sh = int(sh)
+    sw = _UI_SW
+
+    # ---- 版式 ----
+    #   步数放在标题栏右侧，省出一整行（M6 只有 240 高，五行 + 两个按钮挤不下）
+    #   五行数据每行左边一条竖条 = 这行能点，点哪行追加哪一条
+    #   两个按钮：「重试并替换」= 用上一条的类型重采一次、替换最后一条，
+    #             「完成」= 看汇总
+    #     E6/E7 竖屏 240x320：按钮上下排，宽 216，高 44 / 38
+    #     M6 横屏 320x240：屏矮，按钮并排，各 152x36
+    if sh <= 240:
+        Y1 = 30
+        DY = 22
+        Y_LINE = 144
+        B1X = 6
+        B1Y = 158
+        B1W = 152
+        B1H = 36
+        B2X = 162
+        B2Y = 158
+        B2W = 152
+        B2H = 36
+    else:
+        Y1 = 32
+        DY = 30
+        Y_LINE = 176
+        B1X = 12
+        B1Y = 186
+        B1W = sw - 24
+        B1H = 44
+        B2X = 12
+        B2Y = 238
+        B2W = sw - 24
+        B2H = 38
+    XV = int(sw * 0.62)
+    Y2 = Y1 + DY
+    Y3 = Y2 + DY
+    Y4 = Y3 + DY
+    Y5 = Y4 + DY
+
+    def _ar_c(i):
+        # 这一行用哪三种颜色（标签 / 数值 / 左侧竖条）
+        #   一条都没记过 -> 全部正常亮度（否则一进来满屏灰，像坏了）
+        #   最后记的那一行 -> 点亮（标签白、数值黄、竖条青）
+        #   其余 -> 压暗，一眼看出「重试并替换」换的是哪一项
+        if len(_AR_KIND) == 0:
+            return _UI_C_DIM, _UI_C_TXT, _UI_C_TITLE
+        if i == _AR_LAST:
+            return _UI_C_TXT, _UI_C_HI, _UI_C_TITLE
+        return _UI_C_DIM, _UI_C_DIM, _AR_DIM
+
+    def _ar_say(s, c):
+        # 状态提示临时占用底栏：先把底栏那行提示字拿黑底盖掉，
+        # 否则会和「点行记录 · 左键跳过」叠成一团（渲染时看出来的）
+        rcu.SetLCDRectangle2(0, sh - 30, sw - 2, 30, 1, 0x0000)
+        rcu.SetDisplayStringXY(8, sh - 22, s, c, 0x0000, 0)
+
+    while True:
+        # 左键 = 跳过这一步：不记录，直接让程序往下跑
+        #   ★ 必须有一条「什么都不记就出去」的路。面板里尤其需要 ——
+        #     这一步做歪了不想记，总不能逼着记一条错的才能继续。
+        #   ★ 先等抬手：从汇总页按左键返回时手指还没松，不等待会被当成跳过
+        if rcu.GetLeftButton():
+            m = 0
+            while rcu.GetLeftButton() and m < 20:
+                rcu.SetWaitForTime(0.05)
+                m = m + 1
+            return 1
+        # ---- 每帧重画（_ui_head 会清屏，标题/分隔线/按钮要一起画） ----
+        _ui_head("动作记录")
+        rcu.SetDisplayStringXY(sw - 88, 6, "已记 " + str(len(_AR_KIND)) + " 步", _UI_C_HI, 0x0000, 0)
+        # 五行左边的竖条：提示「这行能点」，高度和文字一样（16px）才不歪
+        i = 0
+        while i < 5:
+            c = _ar_c(i)
+            rcu.SetLCDRectangle2(4, Y1 + i * DY, 3, 16, 1, c[2])
+            i = i + 1
+        c = _ar_c(0)
+        rcu.SetDisplayStringXY(12, Y1, "编码", c[0], 0x0000, 0)
+        rcu.SetDisplayStringXY(XV, Y1, _ui_i(_ar_enc(), 6), c[1], 0x0000, 0)
+        c = _ar_c(1)
+        rcu.SetDisplayStringXY(12, Y2, "双轮转角", c[0], 0x0000, 0)
+        rcu.SetDisplayStringXY(XV, Y2, _ui_s1(_ar_body_deg()) + "°", c[1], 0x0000, 0)
+        c = _ar_c(2)
+        rcu.SetDisplayStringXY(12, Y3, "左轮转角", c[0], 0x0000, 0)
+        rcu.SetDisplayStringXY(XV, Y3, _ui_s1(_ar_deg_left()) + "°", c[1], 0x0000, 0)
+        c = _ar_c(3)
+        rcu.SetDisplayStringXY(12, Y4, "右轮转角", c[0], 0x0000, 0)
+        rcu.SetDisplayStringXY(XV, Y4, _ui_s1(_ar_deg_right()) + "°", c[1], 0x0000, 0)
+        c = _ar_c(4)
+        rcu.SetDisplayStringXY(12, Y5, "舵机", c[0], 0x0000, 0)
+        _ar_s = _ar_svo()
+        if _ar_s > -900.0:
+            rcu.SetDisplayStringXY(XV, Y5, _ui_i(_ar_s, 4) + "°", c[1], 0x0000, 0)
+        else:
+            rcu.SetDisplayStringXY(XV, Y5, "  --", _UI_C_DIM, 0x0000, 0)
+        _ui_rule(Y_LINE)
+        # 一条都没记过时按钮画成「不可用」外观（暗底灰字）：
+        # 没有上一步可替换，按下去也只会提示「先点一行」
+        if len(_AR_KIND) == 0:
+            _ui_btn(B1X, B1Y, B1W, B1H, 0x2104)
+            _ui_ctext(B1X, B1Y + (B1H - 16) // 2, B1W, "重试并替换", _UI_C_DIM)
+        else:
+            _ui_btn(B1X, B1Y, B1W, B1H, _UI_C_OK)
+            _ui_ctext(B1X, B1Y + (B1H - 16) // 2, B1W, "重试并替换", _UI_C_TXT)
+        _ui_btn(B2X, B2Y, B2W, B2H, 0x18C3)
+        _ui_ctext(B2X, B2Y + (B2H - 16) // 2, B2W, "完成 · 看汇总", _UI_C_TXT)
+        # 底栏只放得下 160px 左右（240 宽的屏），「重试」靠按钮文字自己说明
+        _ui_foot("点行记录 · 左键跳过", sh)
+
+        if rcu.GetTouchScreen():
+            tx = rcu.GetTouchScreenX()
+            ty = rcu.GetTouchScreenY()
+            # 等抬手：按住不放会被连续判成好几次
+            n = 0
+            while rcu.GetTouchScreen() and n < 40:
+                rcu.SetWaitForTime(0.05)
+                n = n + 1
+            # 1) 先看落在哪一行（行高 DY，上下各让 2px，防相邻行误触）
+            hit = -1
+            i = 0
+            while i < 5:
+                yy = Y1 + i * DY
+                if yy - 2 <= ty and ty <= yy + DY - 4:
+                    hit = i
+                i = i + 1
+            if hit >= 0:
+                r = _ar_take(hit, 0)
+                if r == 1:
+                    _ar_say("已记 " + str(len(_AR_KIND)) + " · " + _AR_NAME[hit], _UI_C_OK)
+                    rcu.SetWaitForTime(0.6)
+                    return 1
+                _ar_say("舵机读不到（模拟舵机不支持）", _UI_C_BAD)
+                rcu.SetWaitForTime(1.2)
+            elif B1X <= tx and tx <= B1X + B1W and B1Y <= ty and ty <= B1Y + B1H:
+                # 「重试并替换」：用上一条的类型重采一次、替换最后一条。
+                # 动作做歪了重跑一遍再点它，汇总页里那条就换成新值，
+                # 不会多出一条错的。
+                n0 = len(_AR_KIND)
+                if n0 == 0:
+                    # 还没有上一步可换：不记，直接告诉用户该怎么做
+                    _ar_say("还没有记录 · 先点上面一行", _UI_C_BAD)
+                    rcu.SetWaitForTime(1.2)
+                else:
+                    r = _ar_take(0, 1)
+                    if r == 1:
+                        _ar_say("已重记 " + str(n0) + " · " + _AR_NAME[_AR_KIND[n0 - 1]], _UI_C_OK)
+                        rcu.SetWaitForTime(0.6)
+                        return 1
+                    _ar_say("舵机读不到（模拟舵机不支持）", _UI_C_BAD)
+                    rcu.SetWaitForTime(1.2)
+            elif B2X <= tx and tx <= B2X + B2W and B2Y <= ty and ty <= B2Y + B2H:
+                # 「完成」：进汇总
+                _ar_list(sh)
+                _AR_PAGE = 0
+                if _AR_PANEL == 1:
+                    # 面板里：看完汇总就回面板，接着跑这一格后面的积木
+                    return 1
+        rcu.SetWaitForTime(0.1)
+    return 1
+`;
+
         const SITE_CORE = `
 # ============================================================
 #  场地学习  —— 由「数据测试」扩展自动生成
@@ -2995,6 +3703,42 @@ def servo_release(kind):
 
                     return `task_panel()\r\n`;
                 },
+                block_RecActionQmZxNvRbLhJd: function (block) {
+                    ScratchBlocks.Python.Import("rcu");
+                    ScratchBlocks.Python.Import("motor");
+                    ScratchBlocks.Python.Import("servo");
+
+                    const Py = ScratchBlocks.Python;
+
+                    // 舵机端口：0 = 不记录，1~8 = 读那个端口的数字舵机角度
+                    const port = String(
+                        block.getFieldValue("AR_SERVO") || "1"
+                    );
+
+                    const sh =
+                        TeStQmZxNvRbLhJdWkCpBlock._detectDevice() === "M6"
+                            ? "240"
+                            : "320";
+
+                    // 面板里也照常生成。面板点完格子是「阻塞调用任务函数」，
+                    // 执行期间面板不画屏、不轮询触摸，所以这里再开一套触摸界面
+                    // 不会打架。panel=1 只改一件事：点「完成」看完汇总直接回面板，
+                    // 而不是回记录界面等你再点一次。
+                    const panel = inPanel() ? "1" : "0";
+
+                    Py.functionNames_["界面工具"] = uiCore(screenW(sh));
+                    Py.functionNames_["动作记录"] = REC_CORE;
+
+                    return (
+                        "record_actions(" +
+                        port +
+                        ", " +
+                        sh +
+                        ", " +
+                        panel +
+                        ")\r\n"
+                    );
+                },
                 block_SiteLearnQzXvBnMkLpRt: function (block) {
                     ScratchBlocks.Python.Import("rcu");
                     ScratchBlocks.Python.Import("sensor");
@@ -3256,6 +4000,21 @@ def servo_release(kind):
                     },
                 },
                 {
+                    opcode: "block_RecActionQmZxNvRbLhJd",
+                    blockType: "command",
+                    // E008 == 23 才启用，其他值这个积木什么都不做（不画屏）。
+                    // 每做完一步动作点一次「记录动作」，全部跑完点「完成」看汇总。
+                    // 舵机端口 0 = 不记录（只记编码和转角）。
+                    text: "动作记录 舵机端口 [AR_SERVO]",
+                    arguments: {
+                        AR_SERVO: {
+                            type: ArgumentType.STRING,
+                            menu: "menu_ar_servo",
+                            defaultValue: "1",
+                        },
+                    },
+                },
+                {
                     opcode: "block_SiteLearnQzXvBnMkLpRt",
                     blockType: "command",
                     text: "场地学习 每组扫描 [SITE_SEC] 秒",
@@ -3363,6 +4122,7 @@ def servo_release(kind):
                 menu_servo_state: "menu_servo_state",
                 menu_servo_speed: "menu_servo_speed",
                 menu_servo_wait: "menu_servo_wait",
+                menu_ar_servo: "menu_ar_servo",
             },
         };
     }
@@ -3572,12 +4332,31 @@ def servo_release(kind):
         ];
     }
 
+    menu_ar_servo() {
+        // 动作记录要读舵机实际角度，只有数字舵机能读；
+        // 模拟舵机（180 度 / 小型）读不到，选「不记录」免得汇总页出现 -- 的坑
+        const out = [
+            {
+                text: "不记录",
+                value: "0",
+            },
+        ];
+        for (let i = 1; i <= 8; i++) {
+            out.push({
+                text: "P" + i,
+                value: String(i),
+            });
+        }
+        return out;
+    }
+
     block_xWknoQCrmKNXfagDMbhD(args) {}
     block_SDOoSPfptMHWVQfTGqXo(args) {}
     block_FjInpFeJYPtLtZVDyiWP(args) {}
     block_ZBtSNzlYrFppaVxQtmWO(args) {}
     block_vFKdnEQUZCVetfTBMaFH(args) {}
     block_MtKpWnQeRbXyZvLhJsDf(args) {}
+    block_RecActionQmZxNvRbLhJd(args) {}
     block_TnPvQmWsXrZkLdBfJhGc(args) {}
     block_SiteLearnQzXvBnMkLpRt(args) {}
     block_AutoTunePidQmZxNvRbLhJd(args) {}

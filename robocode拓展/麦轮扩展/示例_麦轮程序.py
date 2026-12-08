@@ -1,34 +1,429 @@
-# 等效示例: 图形化程序生成的 Python 代码长这样
-# 对应积木: 初始化 -> 灰度反色 -> 巡线 -> 运动到灰度 -> 转向 -> 侧移 -> 停车
+# 等效示例：图形化程序生成的 Python 代码长这样
+# 对应积木：初始化 -> 转向修正 -> 四轮方向 -> 走距离 -> 横移 -> 斜走
+#           -> 转角度 -> 巡线 -> 巡线到探头 -> 停车
 import rcu
+import trace
 import math
 import time
 
-mc_maxspeed = 100
 mc_wheel_r = 3.0
+mc_wheel_b = 12.0
 mc_enc_lines = 360
-mc_turn_c = 0.222
-mc_min_spd = 30
+mc_turn_k = 1.0
+mc_ppc = 19.1
+mc_turn_c = 0.105
+mc_min_spd = 10
 mc_wheel_dir = [1, 1, 1, 1]
 mc_inv = 0
-mc_laste = 0
-mc_ppc = 19.1
+mc_port = 1
+mc_lasterr = 0.0
+mc_lastdir = 0.0
+mc_kp = 8.0
+mc_kd = 3.0
 
-# ---- 以下函数由"初始化麦轮底盘"积木注入(源码见 index.js) ----
-# mc_setup / mc_apply / mc_set4 / mc_stop / mc_set_max / mc_calib
-# mc_dir_fix / mc_set_inv / mc_angle / mc_sensor / mc_until
-# mc_dist_cm / mc_move / mc_move_kt / mc_turn / mc_line_pd / mc_line / mc_line_until
+# ============================================================
+#  麦轮底盘运行时
+#
+#  轮号：1 = 左前 FL，2 = 右前 FR，3 = 左后 BL，4 = 右后 BR
+#  麦轮公式：FL/BR = v(sinθ+cosθ)，FR/BL = v(cosθ-sinθ)
+#
+#  方向约定（和「PID巡线」扩展保持一致）：
+#    转角度  正 = 右转（顺时针）
+#    走距离  速度正 = 前进
+#    横移    速度正 = 向右
+#
+#  循迹卡接 P1，用 trace.GetTraceV2I2C(P1, 9) 一次读回 8 路状态位图，
+#  比每路发一次 I2C 快得多（巡线一拍 10ms，慢一点就跟不上）。
+#
+#  ★ 距离闭环只看四轮编码绝对值的平均，再乘方向系数 kd：
+#    直行/横移 kd=1，斜走 kd=2（只有两个轮子转，平均只有位移的一半）。
+# ============================================================
+
+def mc_setup(d, b, inv):
+    # d = 轮直径 cm（60mm 的轮子填 6），内部换算半径
+    # b = 轮距 cm（左右轮中心距）
+    # inv = 线色，0 黑线 / 1 白线（只在整排读不出线时兜底用）
+    global mc_wheel_r, mc_wheel_b, mc_inv, mc_ppc, mc_turn_c
+    global mc_lasterr, mc_lastdir
+    mc_wheel_r = float(d) / 2.0
+    mc_wheel_b = float(b)
+    mc_inv = int(inv)
+    if mc_wheel_r < 0.1:
+        mc_wheel_r = 0.1
+    if mc_wheel_b < 0.1:
+        mc_wheel_b = 0.1
+    mc_ppc = mc_enc_lines / (3.1415926 * 2.0 * mc_wheel_r)
+    mc_turn_c = 3.1415926 * mc_wheel_b / 360.0 * mc_turn_k
+    mc_lasterr = 0.0
+    mc_lastdir = 0.0
+    mc_stop()
+
+
+def mc_set_turn(k):
+    # 转向修正：100 = 按几何算，实际转少了调大（比如实际 80 度就填 112）
+    global mc_turn_k, mc_turn_c
+    mc_turn_k = float(k) / 100.0
+    if mc_turn_k <= 0.0:
+        mc_turn_k = 1.0
+    mc_turn_c = 3.1415926 * mc_wheel_b / 360.0 * mc_turn_k
+
+
+def mc_apply(i, spd):
+    # 四舍五入而不是 int() 截断：sin(90) 算出来是 0.99999，
+    # int(50 * -0.99999) = -49，另一个轮子 -50 —— 差 1 就会慢慢跑偏
+    v = spd * mc_wheel_dir[i]
+    if v >= 0:
+        v = int(v + 0.5)
+    else:
+        v = -int(-v + 0.5)
+    if v > 100:
+        v = 100
+    if v < -100:
+        v = -100
+    rcu.SetMotor(i + 1, v)
+
+
+def mc_set4(a, b, c, d):
+    mc_apply(0, a)
+    mc_apply(1, b)
+    mc_apply(2, c)
+    mc_apply(3, d)
+
+
+def mc_stop():
+    mc_set4(0, 0, 0, 0)
+
+
+def mc_zero_code():
+    rcu.SetMotorCode(1)
+    rcu.SetMotorCode(2)
+    rcu.SetMotorCode(3)
+    rcu.SetMotorCode(4)
+
+
+def mc_dist_cm():
+    # 四轮编码绝对值的平均，换算成 cm（倒着走也是正数）
+    if mc_ppc <= 0:
+        return 0.0
+    c1 = rcu.GetMotorCode(1)
+    c2 = rcu.GetMotorCode(2)
+    c3 = rcu.GetMotorCode(3)
+    c4 = rcu.GetMotorCode(4)
+    if c1 < 0:
+        c1 = -c1
+    if c2 < 0:
+        c2 = -c2
+    if c3 < 0:
+        c3 = -c3
+    if c4 < 0:
+        c4 = -c4
+    return (c1 + c2 + c3 + c4) / 4.0 / mc_ppc
+
+
+def mc_dir_fix(a, b, c, d):
+    global mc_wheel_dir
+    mc_wheel_dir = [int(a), int(b), int(c), int(d)]
+
+
+def mc_trace():
+    # 一次读回 8 路状态位图（bit0 = 通道1）
+    #   官方 mode 9 = 「通道状态值」；mode 20+ch 才是第 ch 路的模拟值
+    return trace.GetTraceV2I2C(mc_port, 9)
+
+
+def mc_lvl(v):
+    # 压线电平：线上只占少数几路，按少数派投票，不用管卡是「1=看到黑」还是「1=看到白」
+    #   判不出（整排一样，不在线上 / 压在路口）返回 -1
+    c = 0
+    i = 0
+    while i < 7:
+        if ((v >> i) & 1) == 1:
+            c = c + 1
+        i = i + 1
+    if c == 0 or c == 7:
+        return -1
+    if c <= 3:
+        return 1
+    return 0
+
+
+def mc_sensor(n):
+    # 灰度探头第 n 路：1 = 压线
+    n = int(n)
+    if n < 1:
+        n = 1
+    if n > 7:
+        n = 7
+    v = mc_trace()
+    lv = mc_lvl(v)
+    if lv < 0:
+        # 判不出就按「线色」兜底
+        if mc_inv > 0:
+            lv = 0
+        else:
+            lv = 1
+    if ((v >> (n - 1)) & 1) == lv:
+        return 1
+    return 0
+
+
+def mc_coef(angle):
+    # 方向角 -> k1(FL/BR)、k2(FR/BL)、n1/n2（归一化到 ±1）、kd（平均弧长 -> 位移）
+    #   用 pi/180 的精确值，0.01745 会让 sin(180) 算成 0.0006
+    a = angle * 0.0174532925
+    sa = math.sin(a)
+    ca = math.cos(a)
+    k1 = sa + ca
+    k2 = ca - sa
+    mx = k1
+    if k2 > mx:
+        mx = k2
+    if -k1 > mx:
+        mx = -k1
+    if -k2 > mx:
+        mx = -k2
+    if mx < 0.001:
+        return 0.0, 0.0, 0.0, 0.0, 0.0
+    a1 = k1
+    if a1 < 0:
+        a1 = -a1
+    a2 = k2
+    if a2 < 0:
+        a2 = -a2
+    if a1 + a2 < 0.001:
+        return 0.0, 0.0, 0.0, 0.0, 0.0
+    return k1, k2, k1 / mx, k2 / mx, 2.0 * mx / (a1 + a2)
+
+
+def mc_move(angle, speed, dist):
+    # 闭环走 dist cm（正数），方向由 angle 定、前后由 speed 正负定
+    #   梯形加减速 + 末段减速，避免冲过头
+    if dist <= 0:
+        return
+    k1, k2, n1, n2, kd = mc_coef(angle)
+    if kd <= 0.0:
+        return
+    ms = speed
+    if ms < 0:
+        ms = -ms
+    if ms < 1:
+        return
+    s = 1 if speed >= 0 else -1
+    mc_zero_code()
+    st = mc_min_spd
+    if st > ms:
+        st = ms
+    step = ms / 10.0
+    if step < 1:
+        step = 1
+    guard = 3.0 + dist * 0.8
+    t0 = time.time()
+    while True:
+        rcu.SetWaitForTime(0.01)
+        if time.time() - t0 > guard:
+            break
+        d = mc_dist_cm() * kd
+        if d >= dist:
+            break
+        remain = dist - d
+        sc = 1.0
+        if remain < 3.0:
+            sc = remain / 3.0
+            if sc < 0.3:
+                sc = 0.3
+        cs = int(st * sc)
+        if cs < mc_min_spd and ms >= mc_min_spd:
+            cs = mc_min_spd
+        if st < ms:
+            st = st + step
+            if st > ms:
+                st = ms
+        mc_set4(s * cs * n1, s * cs * n2, s * cs * n2, s * cs * n1)
+    mc_stop()
+
+
+def mc_turn(angle, speed):
+    # 原地转：正 = 右转（顺时针），和「PID巡线」的转角度同号
+    if angle == 0:
+        return
+    a = angle
+    s = 1
+    if a < 0:
+        a = -a
+        s = -1
+    if a > 360.0:
+        a = 360.0
+    td = a * mc_turn_c
+    if td <= 0.0:
+        return
+    ms = speed
+    if ms < 0:
+        ms = -ms
+    if ms < 1:
+        return
+    mc_zero_code()
+    st = mc_min_spd
+    if st > ms:
+        st = ms
+    step = ms / 10.0
+    if step < 1:
+        step = 1
+    guard = 3.0 + a * 0.08
+    t0 = time.time()
+    while True:
+        rcu.SetWaitForTime(0.01)
+        if time.time() - t0 > guard:
+            break
+        d = mc_dist_cm()
+        if d >= td:
+            break
+        remain = td - d
+        sc = 1.0
+        if remain < 0.2 * td:
+            sc = remain / (0.2 * td)
+            if sc < 0.3:
+                sc = 0.3
+        cs = int(st * sc)
+        if cs < mc_min_spd and ms >= mc_min_spd:
+            cs = mc_min_spd
+        if st < ms:
+            st = st + step
+            if st > ms:
+                st = ms
+        # 右转：左轮反、右轮正
+        mc_set4(-s * cs, s * cs, -s * cs, s * cs)
+    mc_stop()
+
+
+def mc_set_line(kp, kd):
+    global mc_kp, mc_kd, mc_lasterr, mc_lastdir
+    mc_kp = float(kp)
+    mc_kd = float(kd)
+    mc_lasterr = 0.0
+    mc_lastdir = 0.0
+
+
+def mc_line_err(v):
+    # 7 路加权位置：S1..S7 -> -3..+3，0 = 正中（负 = 线在左边）
+    #   整排读不出线时，按上次的方向给个满偏，车还能拐回来
+    global mc_lastdir
+    lv = mc_lvl(v)
+    if lv < 0:
+        return mc_lastdir * 3.5
+    s = 0
+    n = 0
+    i = 1
+    while i <= 7:
+        if ((v >> (i - 1)) & 1) == lv:
+            s = s + (i - 4)
+            n = n + 1
+        i = i + 1
+    if n == 0:
+        return mc_lastdir * 3.5
+    e = float(s) / n
+    if e > 0.2:
+        mc_lastdir = 1.0
+    elif e < -0.2:
+        mc_lastdir = -1.0
+    return e
+
+
+def mc_line_step(speed):
+    # 巡线一拍：7 路加权位置做误差，PD 输出叠加到左右两侧
+    #   10ms 固定周期，kd 才稳
+    global mc_lasterr
+    rcu.SetWaitForTime(0.01)
+    e = mc_line_err(mc_trace())
+    out = mc_kp * e + mc_kd * (e - mc_lasterr)
+    mc_lasterr = e
+    # 限幅：转向不能把整台车的速度吃掉
+    lim = speed * 0.8
+    if lim < 0:
+        lim = -lim
+    if lim < 20:
+        lim = 20
+    if out > lim:
+        out = lim
+    if out < -lim:
+        out = -lim
+    # 线偏右（out > 0）-> 左轮快右轮慢 -> 右转把线找回来
+    #   黑白线同号：mc_lvl 已经把「压线是 0 还是 1」判过了，这里不再反
+    mc_set4(speed + out, speed - out, speed + out, speed - out)
+
+
+def mc_line_dist(speed, dist):
+    # 巡线走 dist cm：边巡边用编码器算距离，到点停
+    global mc_lasterr, mc_lastdir
+    mc_lasterr = 0.0
+    mc_lastdir = 0.0
+    if dist <= 0:
+        return
+    mc_zero_code()
+    guard = 3.0 + dist * 1.5
+    t0 = time.time()
+    while time.time() - t0 < guard:
+        mc_line_step(speed)
+        if mc_dist_cm() >= dist:
+            break
+    mc_stop()
+
+
+def mc_line_to(sensor, speed):
+    # 巡线到指定探头压线停（20 秒超时保命）
+    global mc_lasterr, mc_lastdir
+    mc_lasterr = 0.0
+    mc_lastdir = 0.0
+    t0 = time.time()
+    while True:
+        if mc_sensor(sensor) > 0:
+            break
+        if time.time() - t0 > 20.0:
+            break
+        mc_line_step(speed)
+    mc_stop()
 
 def task1():
-    mc_setup()                              # 初始化麦轮底盘
-    mc_set_inv(0)                           # 灰度反色 关
-    mc_line(50, 8, 3, 1.0)                  # 巡线 速度50 kp8 kd3 持续1秒
-    mc_line_until(4, 50, 8, 3, 3.0)         # 巡线到传感器 S4 超时3秒
-    mc_until(2, 50, 4, 3.0)                 # 直行到灰度 S4 超时3秒
-    mc_turn(50, 90)                         # 转向 90度 (编码器闭环)
-    mc_move(1, 50, 10)                      # 侧移 10cm
-    mc_move_kt(50, 20, 10)                  # 斜移 20cm 旋转分量 10
-    mc_angle(70, 30)                      # 按角度移动 70速度 30度(官方公式)
-    mc_stop()                               # 停车
+    # 初始化 轮直径 6 cm（60mm 的轮子）轮距 12 cm 线色 黑线
+    mc_setup(6, 12, 0)
+
+    # 设置转向修正 100 %
+    mc_set_turn(100)
+
+    # 四轮方向 左前 正转 右前 正转 左后 反转 右后 正转
+    mc_dir_fix(1, 1, -1, 1)
+
+    # 走距离 速度 60 距离 50   -> 闭环前进 50cm
+    mc_move(0, 60, 50)
+
+    # 横移 速度 50 距离 20     -> 向右平移 20cm
+    mc_move(90, 50, 20)
+
+    # 斜走 右前 速度 50 距离 30 -> 45 度斜走 30cm
+    mc_move(45, 50, 30)
+
+    # 斜走 左后 速度 50 距离 30
+    mc_move(225, 50, 30)
+
+    # 转角度 90 度 速度 50      -> 正数 = 右转
+    mc_turn(90, 50)
+
+    # 转角度 -45 度 速度 40     -> 负数 = 左转
+    mc_turn(-45, 40)
+
+    # 走距离 速度 -50 距离 30   -> 速度负数 = 后退
+    mc_move(0, -50, 30)
+
+    # 设置巡线 Kp 8 Kd 3
+    mc_set_line(8, 3)
+
+    # 巡线距离 速度 40 距离 60  -> 边巡边走 60cm
+    mc_line_dist(40, 60)
+
+    # 巡线到探头 S4 速度 40     -> 巡到第 4 路压线
+    mc_line_to(4, 40)
+
+    # 停车
+    mc_stop()
+
 
 task1()

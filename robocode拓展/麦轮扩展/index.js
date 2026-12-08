@@ -9,33 +9,94 @@ class MecanumWheelExt26ZBlock {
     static _generateCode() {
         return {
             Python: {
-                block_mcInit7Qz2XpKm: function (block) {
+                block_mcInit3QzXpKmWn: function (block) {
                     ScratchBlocks.Python.Import("rcu");
                     ScratchBlocks.Python.Import("math");
                     ScratchBlocks.Python.Import("time");
-                    ScratchBlocks.Python.definition_variables["mc_maxspeed"] = "mc_maxspeed = 100";
-                    ScratchBlocks.Python.definition_variables["mc_wheel_r"] = "mc_wheel_r = 3.0";
-                    ScratchBlocks.Python.definition_variables["mc_enc_lines"] = "mc_enc_lines = 360";
-                    ScratchBlocks.Python.definition_variables["mc_turn_c"] = "mc_turn_c = 0.222";
-                    ScratchBlocks.Python.definition_variables["mc_min_spd"] = "mc_min_spd = 30";
-                    ScratchBlocks.Python.definition_variables["mc_wheel_dir"] = "mc_wheel_dir = [1, 1, 1, 1]";
-                    ScratchBlocks.Python.definition_variables["mc_inv"] = "mc_inv = 0";
-                    ScratchBlocks.Python.definition_variables["mc_laste"] = "mc_laste = 0";
-                    ScratchBlocks.Python.definition_variables["mc_ppc"] = "mc_ppc = 19.1";
-                    ScratchBlocks.Python.functionNames_["麦轮底盘运行时"] = `
-def mc_setup():
-    global mc_laste
+                    ScratchBlocks.Python.Import("trace");
+
+                    const Py = ScratchBlocks.Python;
+                    const d = Py.valueToCode(block, "d", 16) || "6";
+                    const b = Py.valueToCode(block, "b", 16) || "12";
+                    const c = block.getFieldValue("c") || "0";
+
+                    Py.definition_variables["mc_wheel_r"] = "mc_wheel_r = 3.0";
+                    Py.definition_variables["mc_wheel_b"] = "mc_wheel_b = 12.0";
+                    Py.definition_variables["mc_enc_lines"] = "mc_enc_lines = 360";
+                    Py.definition_variables["mc_turn_k"] = "mc_turn_k = 1.0";
+                    Py.definition_variables["mc_ppc"] = "mc_ppc = 19.1";
+                    Py.definition_variables["mc_turn_c"] = "mc_turn_c = 0.105";
+                    Py.definition_variables["mc_min_spd"] = "mc_min_spd = 10";
+                    Py.definition_variables["mc_wheel_dir"] = "mc_wheel_dir = [1, 1, 1, 1]";
+                    Py.definition_variables["mc_inv"] = "mc_inv = 0";
+                    Py.definition_variables["mc_port"] = "mc_port = 1";
+                    Py.definition_variables["mc_lasterr"] = "mc_lasterr = 0.0";
+                    Py.definition_variables["mc_lastdir"] = "mc_lastdir = 0.0";
+                    Py.definition_variables["mc_kp"] = "mc_kp = 8.0";
+                    Py.definition_variables["mc_kd"] = "mc_kd = 3.0";
+
+                    Py.functionNames_["麦轮底盘运行时"] = `
+# ============================================================
+#  麦轮底盘运行时
+#
+#  轮号：1 = 左前 FL，2 = 右前 FR，3 = 左后 BL，4 = 右后 BR
+#  麦轮公式：FL/BR = v(sinθ+cosθ)，FR/BL = v(cosθ-sinθ)
+#
+#  方向约定（和「PID巡线」扩展保持一致）：
+#    转角度  正 = 右转（顺时针）
+#    走距离  速度正 = 前进
+#    横移    速度正 = 向右
+#
+#  循迹卡接 P1，用 trace.GetTraceV2I2C(P1, 9) 一次读回 8 路状态位图，
+#  比每路发一次 I2C 快得多（巡线一拍 10ms，慢一点就跟不上）。
+#
+#  ★ 距离闭环只看四轮编码绝对值的平均，再乘方向系数 kd：
+#    直行/横移 kd=1，斜走 kd=2（只有两个轮子转，平均只有位移的一半）。
+# ============================================================
+
+def mc_setup(d, b, inv):
+    # d = 轮直径 cm（60mm 的轮子填 6），内部换算半径
+    # b = 轮距 cm（左右轮中心距）
+    # inv = 线色，0 黑线 / 1 白线（只在整排读不出线时兜底用）
+    global mc_wheel_r, mc_wheel_b, mc_inv, mc_ppc, mc_turn_c
+    global mc_lasterr, mc_lastdir
+    mc_wheel_r = float(d) / 2.0
+    mc_wheel_b = float(b)
+    mc_inv = int(inv)
+    if mc_wheel_r < 0.1:
+        mc_wheel_r = 0.1
+    if mc_wheel_b < 0.1:
+        mc_wheel_b = 0.1
     mc_ppc = mc_enc_lines / (3.1415926 * 2.0 * mc_wheel_r)
-    mc_laste = 0
+    mc_turn_c = 3.1415926 * mc_wheel_b / 360.0 * mc_turn_k
+    mc_lasterr = 0.0
+    mc_lastdir = 0.0
     mc_stop()
 
+
+def mc_set_turn(k):
+    # 转向修正：100 = 按几何算，实际转少了调大（比如实际 80 度就填 112）
+    global mc_turn_k, mc_turn_c
+    mc_turn_k = float(k) / 100.0
+    if mc_turn_k <= 0.0:
+        mc_turn_k = 1.0
+    mc_turn_c = 3.1415926 * mc_wheel_b / 360.0 * mc_turn_k
+
+
 def mc_apply(i, spd):
-    v = int(spd * mc_wheel_dir[i])
+    # 四舍五入而不是 int() 截断：sin(90) 算出来是 0.99999，
+    # int(50 * -0.99999) = -49，另一个轮子 -50 —— 差 1 就会慢慢跑偏
+    v = spd * mc_wheel_dir[i]
+    if v >= 0:
+        v = int(v + 0.5)
+    else:
+        v = -int(-v + 0.5)
     if v > 100:
         v = 100
     if v < -100:
         v = -100
     rcu.SetMotor(i + 1, v)
+
 
 def mc_set4(a, b, c, d):
     mc_apply(0, a)
@@ -43,67 +104,10 @@ def mc_set4(a, b, c, d):
     mc_apply(2, c)
     mc_apply(3, d)
 
+
 def mc_stop():
     mc_set4(0, 0, 0, 0)
 
-def mc_set_max(v):
-    global mc_maxspeed
-    mc_maxspeed = v
-
-def mc_calib(r, enc, turnc):
-    global mc_wheel_r, mc_enc_lines, mc_turn_c, mc_ppc
-    mc_wheel_r = r
-    mc_enc_lines = enc
-    mc_turn_c = turnc
-    mc_ppc = mc_enc_lines / (3.1415926 * 2.0 * mc_wheel_r)
-
-def mc_dir_fix(a, b, c, d):
-    global mc_wheel_dir
-    mc_wheel_dir = [a, b, c, d]
-
-def mc_set_inv(v):
-    global mc_inv
-    mc_inv = v
-
-def mc_angle(speed, angle):
-    a = angle * 0.01745
-    v = speed * 0.7
-    mc_set4(v * (math.sin(a) + math.cos(a)),
-            v * (math.cos(a) - math.sin(a)),
-            v * (math.cos(a) - math.sin(a)),
-            v * (math.sin(a) + math.cos(a)))
-
-def mc_sensor(n):
-    v = rcu.GetTraceV2I2C(1, 9)
-    b = (v >> (n - 1)) & 1
-    if mc_inv > 0:
-        b = 1 - b
-    return b
-
-def mc_until(mode, speed, sensor, timeout):
-    if mode == 0:
-        mc_set4(-speed, speed, -speed, speed)
-    elif mode == 1:
-        mc_set4(speed, -speed, speed, -speed)
-    elif mode == 2:
-        mc_set4(speed, speed, speed, speed)
-    else:
-        mc_set4(speed, -speed, -speed, speed)
-    t0 = time.time()
-    while time.time() - t0 < timeout:
-        if mc_sensor(sensor) > 0:
-            break
-        rcu.SetWaitForTime(0.005)
-    mc_stop()
-
-def mc_dist_cm():
-    if mc_ppc <= 0:
-        return 0
-    c1 = abs(rcu.GetMotorCode(1))
-    c2 = abs(rcu.GetMotorCode(2))
-    c3 = abs(rcu.GetMotorCode(3))
-    c4 = abs(rcu.GetMotorCode(4))
-    return (c1 + c2 + c3 + c4) / 4.0 / mc_ppc
 
 def mc_zero_code():
     rcu.SetMotorCode(1)
@@ -111,33 +115,129 @@ def mc_zero_code():
     rcu.SetMotorCode(3)
     rcu.SetMotorCode(4)
 
-def mc_ramp(st, ms, step):
-    st = st + step
-    if st > ms:
-        st = ms
-    return st
 
-def mc_move(mode, speed, dist):
+def mc_dist_cm():
+    # 四轮编码绝对值的平均，换算成 cm（倒着走也是正数）
+    if mc_ppc <= 0:
+        return 0.0
+    c1 = rcu.GetMotorCode(1)
+    c2 = rcu.GetMotorCode(2)
+    c3 = rcu.GetMotorCode(3)
+    c4 = rcu.GetMotorCode(4)
+    if c1 < 0:
+        c1 = -c1
+    if c2 < 0:
+        c2 = -c2
+    if c3 < 0:
+        c3 = -c3
+    if c4 < 0:
+        c4 = -c4
+    return (c1 + c2 + c3 + c4) / 4.0 / mc_ppc
+
+
+def mc_dir_fix(a, b, c, d):
+    global mc_wheel_dir
+    mc_wheel_dir = [int(a), int(b), int(c), int(d)]
+
+
+def mc_trace():
+    # 一次读回 8 路状态位图（bit0 = 通道1）
+    #   官方 mode 9 = 「通道状态值」；mode 20+ch 才是第 ch 路的模拟值
+    return trace.GetTraceV2I2C(mc_port, 9)
+
+
+def mc_lvl(v):
+    # 压线电平：线上只占少数几路，按少数派投票，不用管卡是「1=看到黑」还是「1=看到白」
+    #   判不出（整排一样，不在线上 / 压在路口）返回 -1
+    c = 0
+    i = 0
+    while i < 7:
+        if ((v >> i) & 1) == 1:
+            c = c + 1
+        i = i + 1
+    if c == 0 or c == 7:
+        return -1
+    if c <= 3:
+        return 1
+    return 0
+
+
+def mc_sensor(n):
+    # 灰度探头第 n 路：1 = 压线
+    n = int(n)
+    if n < 1:
+        n = 1
+    if n > 7:
+        n = 7
+    v = mc_trace()
+    lv = mc_lvl(v)
+    if lv < 0:
+        # 判不出就按「线色」兜底
+        if mc_inv > 0:
+            lv = 0
+        else:
+            lv = 1
+    if ((v >> (n - 1)) & 1) == lv:
+        return 1
+    return 0
+
+
+def mc_coef(angle):
+    # 方向角 -> k1(FL/BR)、k2(FR/BL)、n1/n2（归一化到 ±1）、kd（平均弧长 -> 位移）
+    #   用 pi/180 的精确值，0.01745 会让 sin(180) 算成 0.0006
+    a = angle * 0.0174532925
+    sa = math.sin(a)
+    ca = math.cos(a)
+    k1 = sa + ca
+    k2 = ca - sa
+    mx = k1
+    if k2 > mx:
+        mx = k2
+    if -k1 > mx:
+        mx = -k1
+    if -k2 > mx:
+        mx = -k2
+    if mx < 0.001:
+        return 0.0, 0.0, 0.0, 0.0, 0.0
+    a1 = k1
+    if a1 < 0:
+        a1 = -a1
+    a2 = k2
+    if a2 < 0:
+        a2 = -a2
+    if a1 + a2 < 0.001:
+        return 0.0, 0.0, 0.0, 0.0, 0.0
+    return k1, k2, k1 / mx, k2 / mx, 2.0 * mx / (a1 + a2)
+
+
+def mc_move(angle, speed, dist):
+    # 闭环走 dist cm（正数），方向由 angle 定、前后由 speed 正负定
+    #   梯形加减速 + 末段减速，避免冲过头
     if dist <= 0:
         return
+    k1, k2, n1, n2, kd = mc_coef(angle)
+    if kd <= 0.0:
+        return
+    ms = speed
+    if ms < 0:
+        ms = -ms
+    if ms < 1:
+        return
     s = 1 if speed >= 0 else -1
-    ms = abs(speed)
-    if mode == 1:
-        d1, d2, d3, d4 = s, -s, -s, s
-    else:
-        d1, d2, d3, d4 = s, s, s, s
     mc_zero_code()
     st = mc_min_spd
+    if st > ms:
+        st = ms
     step = ms / 10.0
     if step < 1:
         step = 1
     guard = 3.0 + dist * 0.8
-    tg = time.time()
+    t0 = time.time()
     while True:
         rcu.SetWaitForTime(0.01)
-        if time.time() - tg > guard:
+        if time.time() - t0 > guard:
             break
-        d = mc_dist_cm()
+        d = mc_dist_cm() * kd
         if d >= dist:
             break
         remain = dist - d
@@ -147,83 +247,47 @@ def mc_move(mode, speed, dist):
             if sc < 0.3:
                 sc = 0.3
         cs = int(st * sc)
-        if cs < mc_min_spd:
+        if cs < mc_min_spd and ms >= mc_min_spd:
             cs = mc_min_spd
         if st < ms:
-            st = mc_ramp(st, ms, step)
-        c1 = abs(rcu.GetMotorCode(1))
-        c2 = abs(rcu.GetMotorCode(2))
-        c3 = abs(rcu.GetMotorCode(3))
-        c4 = abs(rcu.GetMotorCode(4))
-        if mode == 1:
-            al = (c1 + c4) / 2.0
-            ar = (c2 + c3) / 2.0
-            e1 = (al - c1) / 8.0
-            e4 = (al - c4) / 8.0
-            e2 = (ar - c2) / 8.0
-            e3 = (ar - c3) / 8.0
-        else:
-            ad = (c1 + c2 + c3 + c4) / 4.0
-            e1 = (ad - c1) / 8.0
-            e2 = (ad - c2) / 8.0
-            e3 = (ad - c3) / 8.0
-            e4 = (ad - c4) / 8.0
-        v1 = int(cs + e1)
-        v2 = int(cs + e2)
-        v3 = int(cs + e3)
-        v4 = int(cs + e4)
-        if v1 < mc_min_spd:
-            v1 = mc_min_spd
-        if v2 < mc_min_spd:
-            v2 = mc_min_spd
-        if v3 < mc_min_spd:
-            v3 = mc_min_spd
-        if v4 < mc_min_spd:
-            v4 = mc_min_spd
-        mc_set4(d1 * v1, d2 * v2, d3 * v3, d4 * v4)
+            st = st + step
+            if st > ms:
+                st = ms
+        mc_set4(s * cs * n1, s * cs * n2, s * cs * n2, s * cs * n1)
     mc_stop()
 
-def mc_move_kt(speed, dist, kt):
-    if dist <= 0:
-        return
-    s = 1 if speed >= 0 else -1
-    sp = abs(speed)
-    mc_zero_code()
-    guard = 3.0 + dist * 0.8
-    tg = time.time()
-    while True:
-        rcu.SetWaitForTime(0.01)
-        if time.time() - tg > guard:
-            break
-        d = mc_dist_cm()
-        if d >= dist:
-            break
-        remain = dist - d
-        sc = 1.0
-        if remain < 3.0:
-            sc = remain / 3.0
-            if sc < 0.15:
-                sc = 0.15
-        mc_set4(s * (-sp + kt) * sc, s * (sp + kt) * sc, s * (sp + kt) * sc, s * (-sp + kt) * sc)
-    mc_stop()
 
-def mc_turn(speed, angle):
+def mc_turn(angle, speed):
+    # 原地转：正 = 右转（顺时针），和「PID巡线」的转角度同号
     if angle == 0:
         return
-    s = 1 if angle > 0 else -1
-    a = abs(angle)
+    a = angle
+    s = 1
+    if a < 0:
+        a = -a
+        s = -1
+    if a > 360.0:
+        a = 360.0
+    td = a * mc_turn_c
+    if td <= 0.0:
+        return
+    ms = speed
+    if ms < 0:
+        ms = -ms
+    if ms < 1:
+        return
     mc_zero_code()
     st = mc_min_spd
-    ms = abs(speed)
+    if st > ms:
+        st = ms
     step = ms / 10.0
     if step < 1:
         step = 1
-    td = a * mc_turn_c
     guard = 3.0 + a * 0.08
-    tg = time.time()
+    t0 = time.time()
     while True:
         rcu.SetWaitForTime(0.01)
-        if time.time() - tg > guard:
+        if time.time() - t0 > guard:
             break
         d = mc_dist_cm()
         if d >= td:
@@ -235,144 +299,182 @@ def mc_turn(speed, angle):
             if sc < 0.3:
                 sc = 0.3
         cs = int(st * sc)
-        if cs < mc_min_spd:
+        if cs < mc_min_spd and ms >= mc_min_spd:
             cs = mc_min_spd
         if st < ms:
-            st = mc_ramp(st, ms, step)
-        mc_set4(s * cs, -s * cs, s * cs, -s * cs)
+            st = st + step
+            if st > ms:
+                st = ms
+        # 右转：左轮反、右轮正
+        mc_set4(-s * cs, s * cs, -s * cs, s * cs)
     mc_stop()
 
-def mc_line_pd(speed, kp, kd):
-    global mc_laste
+
+def mc_set_line(kp, kd):
+    global mc_kp, mc_kd, mc_lasterr, mc_lastdir
+    mc_kp = float(kp)
+    mc_kd = float(kd)
+    mc_lasterr = 0.0
+    mc_lastdir = 0.0
+
+
+def mc_line_err(v):
+    # 7 路加权位置：S1..S7 -> -3..+3，0 = 正中（负 = 线在左边）
+    #   整排读不出线时，按上次的方向给个满偏，车还能拐回来
+    global mc_lastdir
+    lv = mc_lvl(v)
+    if lv < 0:
+        return mc_lastdir * 3.5
+    s = 0
+    n = 0
+    i = 1
+    while i <= 7:
+        if ((v >> (i - 1)) & 1) == lv:
+            s = s + (i - 4)
+            n = n + 1
+        i = i + 1
+    if n == 0:
+        return mc_lastdir * 3.5
+    e = float(s) / n
+    if e > 0.2:
+        mc_lastdir = 1.0
+    elif e < -0.2:
+        mc_lastdir = -1.0
+    return e
+
+
+def mc_line_step(speed):
+    # 巡线一拍：7 路加权位置做误差，PD 输出叠加到左右两侧
+    #   10ms 固定周期，kd 才稳
+    global mc_lasterr
     rcu.SetWaitForTime(0.01)
-    a = rcu.GetTraceV2I2C(1, 3)
-    b = rcu.GetTraceV2I2C(1, 5)
-    e = a - b
-    out = (kp * e + kd * (e - mc_laste)) / 35.0
-    mc_laste = e
-    if mc_inv > 0:
-        mc_set4(speed + out, speed - out, speed + out, speed - out)
-    else:
-        mc_set4(speed - out, speed + out, speed - out, speed + out)
+    e = mc_line_err(mc_trace())
+    out = mc_kp * e + mc_kd * (e - mc_lasterr)
+    mc_lasterr = e
+    # 限幅：转向不能把整台车的速度吃掉
+    lim = speed * 0.8
+    if lim < 0:
+        lim = -lim
+    if lim < 20:
+        lim = 20
+    if out > lim:
+        out = lim
+    if out < -lim:
+        out = -lim
+    # 线偏右（out > 0）-> 左轮快右轮慢 -> 右转把线找回来
+    #   黑白线同号：mc_lvl 已经把「压线是 0 还是 1」判过了，这里不再反
+    mc_set4(speed + out, speed - out, speed + out, speed - out)
 
-def mc_line(speed, kp, kd, seconds):
-    global mc_laste
-    mc_laste = 0
+
+def mc_line_dist(speed, dist):
+    # 巡线走 dist cm：边巡边用编码器算距离，到点停
+    global mc_lasterr, mc_lastdir
+    mc_lasterr = 0.0
+    mc_lastdir = 0.0
+    if dist <= 0:
+        return
+    mc_zero_code()
+    guard = 3.0 + dist * 1.5
     t0 = time.time()
-    while time.time() - t0 < seconds:
-        mc_line_pd(speed, kp, kd)
+    while time.time() - t0 < guard:
+        mc_line_step(speed)
+        if mc_dist_cm() >= dist:
+            break
     mc_stop()
 
-def mc_line_until(sensor, speed, kp, kd, timeout):
-    global mc_laste
-    mc_laste = 0
+
+def mc_line_to(sensor, speed):
+    # 巡线到指定探头压线停（20 秒超时保命）
+    global mc_lasterr, mc_lastdir
+    mc_lasterr = 0.0
+    mc_lastdir = 0.0
     t0 = time.time()
-    while time.time() - t0 < timeout:
+    while True:
         if mc_sensor(sensor) > 0:
             break
-        mc_line_pd(speed, kp, kd)
+        if time.time() - t0 > 20.0:
+            break
+        mc_line_step(speed)
     mc_stop()
 `;
-                    return `mc_setup()\r\n`;
+                    return `mc_setup(${d}, ${b}, ${c})\r\n`;
                 },
-                block_mcMax3Kd8WnRt: function (block) {
-                    ScratchBlocks.Python.Import("rcu");
-                    let v = ScratchBlocks.Python.valueToCode(block, "v", 16);
-                    return `mc_set_max(${v})\r\n`;
+                block_mcTurnFix3QzXp: function (block) {
+                    const Py = ScratchBlocks.Python;
+                    const k = Py.valueToCode(block, "k", 16) || "100";
+                    return `mc_set_turn(${k})\r\n`;
                 },
-                block_mcCali5Fv9LmYb: function (block) {
+                block_mcDir3QzXpKmWn: function (block) {
                     ScratchBlocks.Python.Import("rcu");
-                    let r = ScratchBlocks.Python.valueToCode(block, "r", 16);
-                    let n = ScratchBlocks.Python.valueToCode(block, "n", 16);
-                    let c = ScratchBlocks.Python.valueToCode(block, "c", 16);
-                    return `mc_calib(${r}, ${n}, ${c})\r\n`;
-                },
-                block_mcDir2Hg7RtQw: function (block) {
-                    ScratchBlocks.Python.Import("rcu");
-                    let a = ScratchBlocks.Python.valueToCode(block, "a", 16);
-                    let b = ScratchBlocks.Python.valueToCode(block, "b", 16);
-                    let c = ScratchBlocks.Python.valueToCode(block, "c", 16);
-                    let d = ScratchBlocks.Python.valueToCode(block, "d", 16);
+                    const a = block.getFieldValue("fl") || "1";
+                    const b = block.getFieldValue("fr") || "1";
+                    const c = block.getFieldValue("bl") || "1";
+                    const d = block.getFieldValue("br") || "1";
                     return `mc_dir_fix(${a}, ${b}, ${c}, ${d})\r\n`;
                 },
-                block_mcInv6Ys4QbZp: function (block) {
-                    let inv = block.getFieldValue("inv");
-                    return `mc_set_inv(${inv})\r\n`;
+                block_mcFwd3QzXpKmWn: function (block) {
+                    ScratchBlocks.Python.Import("rcu");
+                    ScratchBlocks.Python.Import("time");
+                    ScratchBlocks.Python.Import("math");
+                    const Py = ScratchBlocks.Python;
+                    const sp = Py.valueToCode(block, "sp", 16) || "50";
+                    const dist = Py.valueToCode(block, "dist", 16) || "50";
+                    return `mc_move(0, ${sp}, ${dist})\r\n`;
                 },
-                block_mcStop9Nw3KxLu: function (block) {
+                block_mcSide3QzXpKmWn: function (block) {
+                    ScratchBlocks.Python.Import("rcu");
+                    ScratchBlocks.Python.Import("time");
+                    ScratchBlocks.Python.Import("math");
+                    const Py = ScratchBlocks.Python;
+                    const sp = Py.valueToCode(block, "sp", 16) || "50";
+                    const dist = Py.valueToCode(block, "dist", 16) || "30";
+                    return `mc_move(90, ${sp}, ${dist})\r\n`;
+                },
+                block_mcDiag3QzXpKmWn: function (block) {
+                    ScratchBlocks.Python.Import("rcu");
+                    ScratchBlocks.Python.Import("time");
+                    ScratchBlocks.Python.Import("math");
+                    const Py = ScratchBlocks.Python;
+                    const dir = block.getFieldValue("dir") || "45";
+                    const sp = Py.valueToCode(block, "sp", 16) || "50";
+                    const dist = Py.valueToCode(block, "dist", 16) || "30";
+                    return `mc_move(${dir}, ${sp}, ${dist})\r\n`;
+                },
+                block_mcTurn3QzXpKmWn: function (block) {
+                    ScratchBlocks.Python.Import("rcu");
+                    ScratchBlocks.Python.Import("time");
+                    const Py = ScratchBlocks.Python;
+                    const deg = Py.valueToCode(block, "deg", 16) || "90";
+                    const sp = Py.valueToCode(block, "sp", 16) || "50";
+                    return `mc_turn(${deg}, ${sp})\r\n`;
+                },
+                block_mcStop3QzXpKmWn: function (block) {
                     ScratchBlocks.Python.Import("rcu");
                     return `mc_stop()\r\n`;
                 },
-                block_mcAngle1Lj5TaCe: function (block) {
-                    ScratchBlocks.Python.Import("rcu");
-                    ScratchBlocks.Python.Import("math");
-                    let speed = ScratchBlocks.Python.valueToCode(block, "speed", 16);
-                    let angle = ScratchBlocks.Python.valueToCode(block, "angle", 16);
-                    return `mc_angle(${speed}, ${angle})\r\n`;
+                block_mcLineKp3QzXpKm: function (block) {
+                    const Py = ScratchBlocks.Python;
+                    const kp = Py.valueToCode(block, "kp", 16) || "8";
+                    const kd = Py.valueToCode(block, "kd", 16) || "3";
+                    return `mc_set_line(${kp}, ${kd})\r\n`;
                 },
-                block_mcFwd8Rb2CeMd: function (block) {
+                block_mcLineDist3QzXp: function (block) {
                     ScratchBlocks.Python.Import("rcu");
                     ScratchBlocks.Python.Import("time");
-                    let speed = ScratchBlocks.Python.valueToCode(block, "speed", 16);
-                    let dist = ScratchBlocks.Python.valueToCode(block, "dist", 16);
-                    return `mc_move(0, ${speed}, ${dist})\r\n`;
+                    ScratchBlocks.Python.Import("trace");
+                    const Py = ScratchBlocks.Python;
+                    const sp = Py.valueToCode(block, "sp", 16) || "40";
+                    const dist = Py.valueToCode(block, "dist", 16) || "50";
+                    return `mc_line_dist(${sp}, ${dist})\r\n`;
                 },
-                block_mcStrafe4Pd7VgNh: function (block) {
+                block_mcLineTo3QzXpKm: function (block) {
                     ScratchBlocks.Python.Import("rcu");
                     ScratchBlocks.Python.Import("time");
-                    let speed = ScratchBlocks.Python.valueToCode(block, "speed", 16);
-                    let dist = ScratchBlocks.Python.valueToCode(block, "dist", 16);
-                    return `mc_move(1, ${speed}, ${dist})\r\n`;
-                },
-                block_mcStrafeKt3Wm8DyXj: function (block) {
-                    ScratchBlocks.Python.Import("rcu");
-                    ScratchBlocks.Python.Import("time");
-                    let speed = ScratchBlocks.Python.valueToCode(block, "speed", 16);
-                    let dist = ScratchBlocks.Python.valueToCode(block, "dist", 16);
-                    let kt = ScratchBlocks.Python.valueToCode(block, "kt", 16);
-                    return `mc_move_kt(${speed}, ${dist}, ${kt})\r\n`;
-                },
-                block_mcTurn6Zq1HsFa: function (block) {
-                    ScratchBlocks.Python.Import("rcu");
-                    ScratchBlocks.Python.Import("time");
-                    let speed = ScratchBlocks.Python.valueToCode(block, "speed", 16);
-                    let angle = ScratchBlocks.Python.valueToCode(block, "angle", 16);
-                    return `mc_turn(${speed}, ${angle})\r\n`;
-                },
-                block_mcUntil7Tf4NuKr: function (block) {
-                    ScratchBlocks.Python.Import("rcu");
-                    ScratchBlocks.Python.Import("time");
-                    let mode = block.getFieldValue("mode");
-                    let sensor = block.getFieldValue("sensor");
-                    let speed = ScratchBlocks.Python.valueToCode(block, "speed", 16);
-                    let timeout = ScratchBlocks.Python.valueToCode(block, "timeout", 16);
-                    return `mc_until(${mode}, ${speed}, ${sensor}, ${timeout})\r\n`;
-                },
-                block_mcLinePd2Yb9RkQt: function (block) {
-                    ScratchBlocks.Python.Import("rcu");
-                    let speed = ScratchBlocks.Python.valueToCode(block, "speed", 16);
-                    let kp = ScratchBlocks.Python.valueToCode(block, "kp", 16);
-                    let kd = ScratchBlocks.Python.valueToCode(block, "kd", 16);
-                    return `mc_line_pd(${speed}, ${kp}, ${kd})\r\n`;
-                },
-                block_mcLineT5Xc3PaVm: function (block) {
-                    ScratchBlocks.Python.Import("rcu");
-                    ScratchBlocks.Python.Import("time");
-                    let speed = ScratchBlocks.Python.valueToCode(block, "speed", 16);
-                    let kp = ScratchBlocks.Python.valueToCode(block, "kp", 16);
-                    let kd = ScratchBlocks.Python.valueToCode(block, "kd", 16);
-                    let sec = ScratchBlocks.Python.valueToCode(block, "sec", 16);
-                    return `mc_line(${speed}, ${kp}, ${kd}, ${sec})\r\n`;
-                },
-                block_mcLineU9Lp4WsBn: function (block) {
-                    ScratchBlocks.Python.Import("rcu");
-                    ScratchBlocks.Python.Import("time");
-                    let sensor = block.getFieldValue("sensor");
-                    let speed = ScratchBlocks.Python.valueToCode(block, "speed", 16);
-                    let kp = ScratchBlocks.Python.valueToCode(block, "kp", 16);
-                    let kd = ScratchBlocks.Python.valueToCode(block, "kd", 16);
-                    let timeout = ScratchBlocks.Python.valueToCode(block, "timeout", 16);
-                    return `mc_line_until(${sensor}, ${speed}, ${kp}, ${kd}, ${timeout})\r\n`;
+                    ScratchBlocks.Python.Import("trace");
+                    const Py = ScratchBlocks.Python;
+                    const s = block.getFieldValue("s") || "4";
+                    const sp = Py.valueToCode(block, "sp", 16) || "40";
+                    return `mc_line_to(${s}, ${sp})\r\n`;
                 },
             },
         };
@@ -384,162 +486,142 @@ def mc_line_until(sensor, speed, kp, kd, timeout):
             color1: "#0F6E56",
             color2: "#085041",
             color3: "#04342C",
-            blockIconURI: this.imgs.blockIcon["MC"],
-            menuIconURI: this.imgs.menuIcon["MC"],
+            blockIconURI:
+                (this.imgs && this.imgs.blockIcon && this.imgs.blockIcon["MC"]) ||
+                "",
+            menuIconURI:
+                (this.imgs && this.imgs.menuIcon && this.imgs.menuIcon["MC"]) ||
+                "",
             supportDevice: ["E6", "E7", "M6"],
             blocks: [
                 {
-                    opcode: "block_mcInit7Qz2XpKm",
+                    opcode: "block_mcInit3QzXpKmWn",
                     blockType: "command",
-                    text: "初始化麦轮底盘",
-                },
-                {
-                    opcode: "block_mcMax3Kd8WnRt",
-                    blockType: "command",
-                    text: "设置最大速度 [v]",
+                    text: "初始化 轮直径 [d] cm 轮距 [b] cm 线色 [c]",
                     arguments: {
-                        v: { type: "number", defaultValue: "100" },
+                        d: { type: "number", defaultValue: "6" },
+                        b: { type: "number", defaultValue: "12" },
+                        c: { type: "string", menu: "menu_mcColor", defaultValue: "0" },
                     },
                 },
                 {
-                    opcode: "block_mcCali5Fv9LmYb",
+                    opcode: "block_mcTurnFix3QzXp",
                     blockType: "command",
-                    text: "标定 轮径 [r] cm 编码器线数 [n] 每度行驶 [c] cm",
+                    text: "设置转向修正 [k] %",
                     arguments: {
-                        r: { type: "number", defaultValue: "3" },
-                        n: { type: "number", defaultValue: "360" },
-                        c: { type: "number", defaultValue: "0.222" },
+                        k: { type: "number", defaultValue: "100" },
                     },
                 },
                 {
-                    opcode: "block_mcDir2Hg7RtQw",
+                    opcode: "block_mcDir3QzXpKmWn",
                     blockType: "command",
-                    text: "四轮方向修正 FL [a] FR [b] BL [c] BR [d]",
+                    text: "四轮方向 左前 [fl] 右前 [fr] 左后 [bl] 右后 [br]",
                     arguments: {
-                        a: { type: "number", defaultValue: "1" },
-                        b: { type: "number", defaultValue: "1" },
-                        c: { type: "number", defaultValue: "1" },
-                        d: { type: "number", defaultValue: "1" },
+                        fl: { type: "string", menu: "menu_mcSign", defaultValue: "1" },
+                        fr: { type: "string", menu: "menu_mcSign", defaultValue: "1" },
+                        bl: { type: "string", menu: "menu_mcSign", defaultValue: "1" },
+                        br: { type: "string", menu: "menu_mcSign", defaultValue: "1" },
                     },
                 },
                 {
-                    opcode: "block_mcInv6Ys4QbZp",
+                    opcode: "block_mcFwd3QzXpKmWn",
                     blockType: "command",
-                    text: "灰度反色 [inv]",
+                    text: "走距离 速度 [sp] 距离 [dist] cm",
                     arguments: {
-                        inv: { type: "string", menu: "menu_mcInv", defaultValue: "0" },
+                        sp: { type: "number", defaultValue: "50" },
+                        dist: { type: "number", defaultValue: "50" },
                     },
                 },
                 {
-                    opcode: "block_mcStop9Nw3KxLu",
+                    opcode: "block_mcSide3QzXpKmWn",
+                    blockType: "command",
+                    text: "横移 速度 [sp] 距离 [dist] cm",
+                    arguments: {
+                        sp: { type: "number", defaultValue: "50" },
+                        dist: { type: "number", defaultValue: "30" },
+                    },
+                },
+                {
+                    opcode: "block_mcDiag3QzXpKmWn",
+                    blockType: "command",
+                    text: "斜走 [dir] 速度 [sp] 距离 [dist] cm",
+                    arguments: {
+                        dir: { type: "string", menu: "menu_mcDiag", defaultValue: "45" },
+                        sp: { type: "number", defaultValue: "50" },
+                        dist: { type: "number", defaultValue: "30" },
+                    },
+                },
+                {
+                    opcode: "block_mcTurn3QzXpKmWn",
+                    blockType: "command",
+                    text: "转角度 [deg] 度 速度 [sp]",
+                    arguments: {
+                        deg: { type: "number", defaultValue: "90" },
+                        sp: { type: "number", defaultValue: "50" },
+                    },
+                },
+                {
+                    opcode: "block_mcStop3QzXpKmWn",
                     blockType: "command",
                     text: "停车",
                 },
                 {
-                    opcode: "block_mcAngle1Lj5TaCe",
+                    opcode: "block_mcLineKp3QzXpKm",
                     blockType: "command",
-                    text: "按角度移动 速度 [speed] 方向 [angle] 度",
+                    text: "设置巡线 Kp [kp] Kd [kd]",
                     arguments: {
-                        speed: { type: "number", defaultValue: "50" },
-                        angle: { type: "number", defaultValue: "90" },
-                    },
-                },
-                {
-                    opcode: "block_mcFwd8Rb2CeMd",
-                    blockType: "command",
-                    text: "直行 速度 [speed] 距离 [dist] cm",
-                    arguments: {
-                        speed: { type: "number", defaultValue: "50" },
-                        dist: { type: "number", defaultValue: "10" },
-                    },
-                },
-                {
-                    opcode: "block_mcStrafe4Pd7VgNh",
-                    blockType: "command",
-                    text: "侧移 速度 [speed] 距离 [dist] cm",
-                    arguments: {
-                        speed: { type: "number", defaultValue: "50" },
-                        dist: { type: "number", defaultValue: "10" },
-                    },
-                },
-                {
-                    opcode: "block_mcStrafeKt3Wm8DyXj",
-                    blockType: "command",
-                    text: "斜移 速度 [speed] 距离 [dist] cm 旋转分量 [kt]",
-                    arguments: {
-                        speed: { type: "number", defaultValue: "50" },
-                        dist: { type: "number", defaultValue: "10" },
-                        kt: { type: "number", defaultValue: "0" },
-                    },
-                },
-                {
-                    opcode: "block_mcTurn6Zq1HsFa",
-                    blockType: "command",
-                    text: "转向 速度 [speed] 角度 [angle] 度",
-                    arguments: {
-                        speed: { type: "number", defaultValue: "50" },
-                        angle: { type: "number", defaultValue: "90" },
-                    },
-                },
-                {
-                    opcode: "block_mcUntil7Tf4NuKr",
-                    blockType: "command",
-                    text: "运动到灰度 [mode] 速度 [speed] 传感器 [sensor] 超时 [timeout] 秒",
-                    arguments: {
-                        mode: { type: "string", menu: "menu_mcMode", defaultValue: "2" },
-                        speed: { type: "number", defaultValue: "50" },
-                        sensor: { type: "string", menu: "menu_mcSensor", defaultValue: "4" },
-                        timeout: { type: "number", defaultValue: "3" },
-                    },
-                },
-                {
-                    opcode: "block_mcLinePd2Yb9RkQt",
-                    blockType: "command",
-                    text: "巡线 速度 [speed] kp [kp] kd [kd]",
-                    arguments: {
-                        speed: { type: "number", defaultValue: "50" },
                         kp: { type: "number", defaultValue: "8" },
                         kd: { type: "number", defaultValue: "3" },
                     },
                 },
                 {
-                    opcode: "block_mcLineT5Xc3PaVm",
+                    opcode: "block_mcLineDist3QzXp",
                     blockType: "command",
-                    text: "巡线 速度 [speed] kp [kp] kd [kd] 持续 [sec] 秒",
+                    text: "巡线距离 速度 [sp] 距离 [dist] cm",
                     arguments: {
-                        speed: { type: "number", defaultValue: "50" },
-                        kp: { type: "number", defaultValue: "8" },
-                        kd: { type: "number", defaultValue: "3" },
-                        sec: { type: "number", defaultValue: "1" },
+                        sp: { type: "number", defaultValue: "40" },
+                        dist: { type: "number", defaultValue: "50" },
                     },
                 },
                 {
-                    opcode: "block_mcLineU9Lp4WsBn",
+                    opcode: "block_mcLineTo3QzXpKm",
                     blockType: "command",
-                    text: "巡线到传感器 [sensor] 速度 [speed] kp [kp] kd [kd] 超时 [timeout] 秒",
+                    text: "巡线到探头 [s] 速度 [sp]",
                     arguments: {
-                        sensor: { type: "string", menu: "menu_mcSensor", defaultValue: "4" },
-                        speed: { type: "number", defaultValue: "50" },
-                        kp: { type: "number", defaultValue: "8" },
-                        kd: { type: "number", defaultValue: "3" },
-                        timeout: { type: "number", defaultValue: "3" },
+                        s: { type: "string", menu: "menu_mcSensor", defaultValue: "4" },
+                        sp: { type: "number", defaultValue: "40" },
                     },
                 },
             ],
             menus: {
-                menu_mcMode: "menu_mcMode",
+                menu_mcColor: "menu_mcColor",
+                menu_mcSign: "menu_mcSign",
+                menu_mcDiag: "menu_mcDiag",
                 menu_mcSensor: "menu_mcSensor",
-                menu_mcInv: "menu_mcInv",
             },
         };
     }
 
-    menu_mcMode() {
+    menu_mcColor() {
         return [
-            { text: "原地逆时针", value: "0" },
-            { text: "原地顺时针", value: "1" },
-            { text: "直行", value: "2" },
-            { text: "侧移", value: "3" },
+            { text: "黑线", value: "0" },
+            { text: "白线", value: "1" },
+        ];
+    }
+
+    menu_mcSign() {
+        return [
+            { text: "正转", value: "1" },
+            { text: "反转", value: "-1" },
+        ];
+    }
+
+    menu_mcDiag() {
+        return [
+            { text: "右前", value: "45" },
+            { text: "右后", value: "135" },
+            { text: "左后", value: "225" },
+            { text: "左前", value: "315" },
         ];
     }
 
@@ -552,31 +634,21 @@ def mc_line_until(sensor, speed, kp, kd, timeout):
             { text: "S5", value: "5" },
             { text: "S6", value: "6" },
             { text: "S7", value: "7" },
+            { text: "S8", value: "8" },
         ];
     }
 
-    menu_mcInv() {
-        return [
-            { text: "关", value: "0" },
-            { text: "开", value: "1" },
-        ];
-    }
-
-    block_mcInit7Qz2XpKm(args) {}
-    block_mcMax3Kd8WnRt(args) {}
-    block_mcCali5Fv9LmYb(args) {}
-    block_mcDir2Hg7RtQw(args) {}
-    block_mcInv6Ys4QbZp(args) {}
-    block_mcStop9Nw3KxLu(args) {}
-    block_mcAngle1Lj5TaCe(args) {}
-    block_mcFwd8Rb2CeMd(args) {}
-    block_mcStrafe4Pd7VgNh(args) {}
-    block_mcStrafeKt3Wm8DyXj(args) {}
-    block_mcTurn6Zq1HsFa(args) {}
-    block_mcUntil7Tf4NuKr(args) {}
-    block_mcLinePd2Yb9RkQt(args) {}
-    block_mcLineT5Xc3PaVm(args) {}
-    block_mcLineU9Lp4WsBn(args) {}
+    block_mcInit3QzXpKmWn(args) {}
+    block_mcTurnFix3QzXp(args) {}
+    block_mcDir3QzXpKmWn(args) {}
+    block_mcFwd3QzXpKmWn(args) {}
+    block_mcSide3QzXpKmWn(args) {}
+    block_mcDiag3QzXpKmWn(args) {}
+    block_mcTurn3QzXpKmWn(args) {}
+    block_mcStop3QzXpKmWn(args) {}
+    block_mcLineKp3QzXpKm(args) {}
+    block_mcLineDist3QzXp(args) {}
+    block_mcLineTo3QzXpKm(args) {}
 }
 (function () {
     return {

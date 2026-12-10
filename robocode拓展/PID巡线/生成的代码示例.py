@@ -520,7 +520,12 @@ def trace_refresh():
     lo = 4095
     hi = 0
     for i in range(1, 8):
-        v = trace.GetTraceV2I2C(PID_TRACE_PORT, i)
+        # ★ 模拟值寄存器 = 20 + 通道号。
+        #   官方块 GetTraceV2I2C 就是按 mode = 20 + 通道 生成的；
+        #   直接传 1~7 是无效寄存器，读回来全是 0 ——
+        #   极差恒为 0，_trace_ok 永远是 False，等于模拟值一直没生效、
+        #   全程跑在数字量兜底上（精度白瞎了）。
+        v = trace.GetTraceV2I2C(PID_TRACE_PORT, 20 + i)
         if v < 0:
             v = 0
         elif v > 4095:

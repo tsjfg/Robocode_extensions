@@ -183,6 +183,25 @@ def _ui_s1(v):
     return _ui_rpad(_ui_f1(v), 7)
 
 
+def _ui_svo(p):
+    # 数字舵机角度文字：右对齐 4 位 + "°"
+    #   ★ 必须 try：选中的端口没接舵机时 GetMagneticServoDegree 会抛异常，
+    #     不接住整个界面函数会直接退出（表现就是「闪一下就没了」）
+    try:
+        return _ui_i(float(servo.GetMagneticServoDegree(int(p))), 4) + "°"
+    except:
+        return "  --"
+
+
+def _ui_svo_rel(p):
+    # 释放数字舵机扭矩（界面上可以用手掰着看角度）
+    #   端口没接舵机、或者是小型 / 180 度舵机，都不该让界面挂掉
+    try:
+        servo.SetMagneticServoMotor(int(p), 0)
+    except:
+        pass
+
+
 # ------- 车体转角（按编码值算，和 PID巡线 的「转角度」积木同一套几何） -------
 #   角度 = 两轮走过的弧长差 / 轮距，而弧长 = 编码值 / 每圈编码 × 轮周长
 #   化简后：角度(度) = (左轮 - 右轮) × 轮径 × 180 / (每圈编码 × 轮距)
@@ -387,7 +406,9 @@ def _drv_detect():
         return 4
     _DRV_MODE = 4
     for i in range(1, 8):
-        if trace.GetTraceV2I2C(_DRV_PORT, i) > 0:
+        # ★ 循迹卡的模拟值寄存器是 20+通道（官方块 GetTraceV2I2C 就是 20+通道），
+        #   直接传 1~7 是无效寄存器，读回来全是 0 —— 会误判成 4 光电
+        if trace.GetTraceV2I2C(_DRV_PORT, 20 + i) > 0:
             _DRV_MODE = 7
             break
     return _DRV_MODE
@@ -536,7 +557,7 @@ def _drv_err_trace():
     hi = 0
     raw = _DRV_RAW
     for i in range(1, 8):
-        v = trace.GetTraceV2I2C(_DRV_PORT, i)
+        v = trace.GetTraceV2I2C(_DRV_PORT, 20 + i)
         if v < 0:
             v = 0
         elif v > 4095:
@@ -681,8 +702,9 @@ def _drv_stop():
         /**
          * 动作记录底层 —— 「动作记录」积木生成。
          *
-         * E008 == 23 才启用；其他值积木立刻返回，不画屏、不读传感器，
-         * 等于这个积木不存在 —— 比赛时只改控制器一个地址就能关掉调试。
+         * 拖进程序就生效，不再要求控制器 E008 填 23。
+         * 开关就是这个积木本身：要关掉就把积木从流程里拿掉（或放进不执行的分支）。
+         * ★ 比赛前记得检查一遍：留着这个积木会停在记录界面等人点屏幕。
          *
          * 流程：每做完一步动作点「记录动作」存一条 -> 程序继续跑下一步 ->
          *       全部跑完点「完成」-> 清屏按顺序列出 序号 + 动作 + 数据。
@@ -703,7 +725,7 @@ def _drv_stop():
 # ============================================================
 #  动作记录 —— 由「数据测试」扩展自动生成
 #
-#  E008 == 23 启用，其他值直接返回（不画屏、不占时间）。
+#  拖进程序就生效，不需要 E008 填 23。要关掉就把积木拿掉。
 #
 #  记录界面：五行实时数据 + 两个按钮
 #     点某一行  = 追加一条该类型的记录，记完立刻返回让程序继续跑下一步
@@ -1208,15 +1230,13 @@ def _ar_list(sh):
 
 
 def record_actions(port, sh, panel=0):
-    # 积木入口。E008 != 23 时什么都不做（连屏幕都不碰）
+    # 积木入口。拖进程序就生效，不再检查 E008。
     #
     #   panel = 1 表示这个积木在任务面板的格子里：
     #     面板点完格子是「阻塞调用任务函数」的，执行期间面板不画屏、不轮询触摸，
     #     所以这里再开一套触摸界面不会打架。panel 只影响一件事 ——
     #     点「完成」看完汇总之后是回面板（1）还是回记录界面（0）。
     global _AR_PORT, _AR_PAGE, _AR_SEL, _AR_PANEL, _AR_K
-    if rcu.GetData(8) != 23:
-        return 0
 
     _AR_PORT = int(port)
     _AR_PAGE = 0
@@ -1441,6 +1461,30 @@ _SITE_TRACE_PORT = 1        # 循迹卡插在哪个端口（P1~P8）
 #       存的是绝对值，黑白方向由读的一方按自己的「巡线颜色」判断。
 _SITE_SPAN_BASE = 11        # 起始地址：P1~P4 -> E011~E014（E004 让给轮胎类型了）
 _SITE_SPAN_MAX = 4095       # 12 位 ADC 满量程（0~4095），超出按满量程存
+
+# 本次运行里哪一组已经扫成功（0 = 还没扫，1 = 已学）
+#   只用来在菜单页标「已学」，以及结果页提示「另一组也扫一遍」。
+#   不写进控制器：换一组场地本来就该重扫，重跑程序后重新从 0 开始更不容易搞混。
+_SITE_DONE = [0, 0]
+
+
+def _site_has_tune():
+    # 程序里拖了「自动整定PID」积木吗？
+    #   那块积木会在模块级定义 autotune_pid；没拖的话名字不存在 -> NameError。
+    #   用来决定菜单页要不要提示「左键退出 下一块自动整定」。
+    #   ★ 只提示，不调用 —— 场地学习不负责替用户启动整定。
+    try:
+        _f = autotune_pid
+        return 1
+    except:
+        return 0
+
+
+def _site_done_tip(group):
+    # 结果页成功时的下一步：另一组还没扫就先提醒，别让人以为学完了
+    if _SITE_DONE[1 - group] == 0:
+        return "已记住 另一组也扫一遍"
+    return "已记住 两组都学完"
 
 
 def _site_mode(mode):
@@ -1710,7 +1754,7 @@ def _site_scan_show(group, ok, code, why, lo, hi, thr, okc, sh):
         rcu.SetDisplayStringXY(8, top + j * h, _ui_pad(line, 24), c, 0x0000, 0)
     if ok == 1:
         rcu.SetDisplayStringXY(8, y_info, "黑白差 " + str(hi[0] - lo[0]) + " / " + str(hi[1] - lo[1]), _UI_C_DIM, 0x0000, 0)
-        rcu.SetDisplayStringXY(8, y_tip, "已记住 重跑不用再学", _UI_C_OK, 0x0000, 0)
+        rcu.SetDisplayStringXY(8, y_tip, _site_done_tip(group), _UI_C_OK, 0x0000, 0)
     else:
         rcu.SetDisplayStringXY(8, y_info, _ui_pad(why, 20), _UI_C_BAD, 0x0000, 0)
         rcu.SetDisplayStringXY(8, y_tip, _site_scan_advice(group, code), _UI_C_HI, 0x0000, 0)
@@ -1728,6 +1772,8 @@ def site_scan(group, seconds, hold, sh):
     if seconds > 30:
         seconds = 30
     ok, code, why, lo, hi, thr, okc = _site_scan_run(group, seconds, sh)
+    if ok == 1:
+        _SITE_DONE[group] = 1        # 先标「已学」，结果页才知道还差哪组
     _site_scan_show(group, ok, code, why, lo, hi, thr, okc, sh)
     if ok == 1:
         idx = _site_scan_idx(group)
@@ -1810,6 +1856,11 @@ def _site_menu_draw(mode, seconds, sh, sw):
         a2 = "误差来源 要求同款"
         b1 = "扫描 P1 P4"
         b2 = "外侧两路 路口判断"
+    # 扫过的那一组在副标题后面标「已学」，一眼看出还差哪组
+    if _SITE_DONE[0] == 1:
+        a2 = a2 + " 已学"
+    if _SITE_DONE[1] == 1:
+        b2 = b2 + " 已学"
     y1, y2, h = _site_btn_geo(sh)
     m = 12
     w = sw - m * 2
@@ -1819,6 +1870,21 @@ def _site_menu_draw(mode, seconds, sh, sw):
     _ui_ctext(m, y1 + h - 24, w, a2, _UI_C_DIM)
     _ui_ctext(m, y2 + 8, w, b1, _UI_C_TXT)
     _ui_ctext(m, y2 + h - 24, w, b2, _UI_C_DIM)
+    # ---- 用法提示：写在按钮下面，不然很多人扫完一组就以为学完了 ----
+    if sh < 280:
+        yh = 174
+        dyh = 18
+    else:
+        yh = 226
+        dyh = 22
+    rcu.SetDisplayStringXY(8, yh, "先扫上面一组 再扫下面一组", _UI_C_DIM, 0x0000, 0)
+    if sh >= 280:
+        rcu.SetDisplayStringXY(8, yh + dyh, "两组都成功 重跑就不用再学", _UI_C_OK, 0x0000, 0)
+        if _site_has_tune() == 1:
+            rcu.SetDisplayStringXY(8, yh + dyh * 2, "左键退出 下一块自动整定", _UI_C_HI, 0x0000, 0)
+    else:
+        if _site_has_tune() == 1:
+            rcu.SetDisplayStringXY(8, yh + dyh, "左键退出 下一块自动整定", _UI_C_HI, 0x0000, 0)
     _ui_foot("E007=" + str(rcu.GetData(7)) + " · 每组 " + str(seconds) + " 秒", sh)
 
 
@@ -1848,7 +1914,8 @@ def _site_trace_scan(group, seconds, sh):
         buf.append([])
     for k in range(n):
         for j in range(nc):
-            v = trace.GetTraceV2I2C(_SITE_TRACE_PORT, chs[j])
+            # 模拟值寄存器 = 20 + 通道（和官方 GetTraceV2I2C 块一致）
+            v = trace.GetTraceV2I2C(_SITE_TRACE_PORT, 20 + chs[j])
             buf[j].append(v)
             rcu.SetDisplayStringXY(8, top + j * hh, "CH" + str(chs[j]) + _ui_i(v, 6), _UI_C_TXT, 0x0000, 0)
         if sh >= 280:
@@ -1888,6 +1955,7 @@ def _site_trace_scan(group, seconds, sh):
     if ok == 1:
         for j in range(nc):
             trace.SetTraceV2Threshold(_SITE_TRACE_PORT, chs[j], thr[j])
+        _SITE_DONE[group] = 1        # 先标「已学」，结果页才知道还差哪组
     _site_trace_show(group, chs, ok, code, why, lo, hi, thr, okc, span_min, sh)
     return ok
 
@@ -1929,7 +1997,7 @@ def _site_trace_show(group, chs, ok, code, why, lo, hi, thr, okc, span_min, sh):
         rcu.SetDisplayStringXY(8, top + j * hh, _ui_pad(line, 22), c, 0x0000, 0)
     if ok == 1:
         rcu.SetDisplayStringXY(8, y_info, "最小黑白差 " + str(span_min), _UI_C_DIM, 0x0000, 0)
-        rcu.SetDisplayStringXY(8, y_tip, "已记住 重跑不用再学", _UI_C_OK, 0x0000, 0)
+        rcu.SetDisplayStringXY(8, y_tip, _site_done_tip(group), _UI_C_OK, 0x0000, 0)
     else:
         rcu.SetDisplayStringXY(8, y_info, _ui_pad(why, 20), _UI_C_BAD, 0x0000, 0)
         rcu.SetDisplayStringXY(8, y_tip, _site_scan_advice(group, code), _UI_C_HI, 0x0000, 0)
@@ -2148,7 +2216,8 @@ def _tune_has_trace():
     try:
         s = 0
         for i in range(1, 8):
-            v = trace.GetTraceV2I2C(_TUNE_PORT, i)
+            # 模拟值寄存器 = 20 + 通道；传 1~7 是无效寄存器，读回 0 会误判「没插卡」
+            v = trace.GetTraceV2I2C(_TUNE_PORT, 20 + i)
             if v < 0 or v > 4095:
                 return False
             s = s + v
@@ -2219,7 +2288,9 @@ def _tune_err_trace():
     hi = 0
     raw = [0, 0, 0, 0, 0, 0, 0, 0]
     for i in range(1, 8):
-        v = trace.GetTraceV2I2C(_TUNE_PORT, i)
+        # ★ 必须 20+通道：读成 0 的话 span 恒为 0，会被判成「永久脱线」，
+        #   继电器法整定的误差就一直是满偏 —— 车只会朝一个方向转圈
+        v = trace.GetTraceV2I2C(_TUNE_PORT, 20 + i)
         if v < 0:
             v = 0
         elif v > 4095:
@@ -3174,7 +3245,7 @@ def servo_release(kind):
                         const x = COLS[(i - 1) % 2];
                         const y = TOP + Math.floor((i - 1) / 2) * DY;
                         draws.push(
-                            `rcu.SetDisplayStringXY(${x}, ${y}, "P${i}" + _ui_i(servo.GetMagneticServoDegree(${i}), 4) + "°", _UI_C_TXT, 0x0000, 0)`
+                            `rcu.SetDisplayStringXY(${x}, ${y}, "P${i}" + _ui_svo(${i}), _UI_C_TXT, 0x0000, 0)`
                         );
                     }
                     if (draws.length === 0) draws.push("pass");
@@ -3191,8 +3262,12 @@ def servo_release(kind):
                     ];
 
                     const initLines = [];
+                    // 只释放「选中的」端口：没选的端口上可能装着夹爪 / 机械臂，
+                    // 跟着一起释放会当场掉下来。
+                    // ★ 每条都走 _ui_svo_rel（内部 try），端口没接舵机也不会让界面挂掉。
                     for (let i = 1; i <= 8; i++) {
-                        initLines.push(`servo.SetMagneticServoMotor(${i}, 0)`);
+                        if (!ports.includes(String(i))) continue;
+                        initLines.push(`_ui_svo_rel(${i})`);
                     }
                     // 标题栏 / 底栏 / 分隔线只画一次，跟着初始化走
                     initLines.push('_ui_head("角度")');
@@ -3203,7 +3278,18 @@ def servo_release(kind):
                             (screenW(SH) - 2) +
                             ", 1, 1, _UI_LINE)"
                     );
-                    initLines.push('_ui_foot("左键 角度清零", ' + SH + ")");
+                    // 底栏提示要按「面板内 / 面板外」分开写：
+                    //   面板外的独立显示是死循环，必须让用户知道怎么出去；
+                    //   面板内没有循环，右键退出不适用（面板自己有退出方式）。
+                    initLines.push(
+                        '_ui_foot("' +
+                            (inPanel()
+                                ? "左键 角度清零"
+                                : "左键 清零 · 右键 退出") +
+                            '", ' +
+                            SH +
+                            ")"
+                    );
 
                     const ind = (arr, n) =>
                         arr.map((l) => "    ".repeat(n) + l).join("\n");
@@ -3234,10 +3320,16 @@ def servo_release(kind):
                     }
 
                     // 面板外：独立死循环显示（加 0.05 秒节拍，不再全速刷屏）
+                    //   ★ 右键 = 退出。以前这个循环只有「左键清零」，没有任何出口，
+                    //     进了「显示角度」就只能去控制器上强停程序 —— 调试时很别扭。
+                    //     左键的「清零」保持不变（那是调车时最常用的动作），
+                    //     退出另给一个键，两个功能互不抢占。
                     Py.functionNames_["显示角度"] =
                         "\ndef show_angles():\n" +
                         ind(initLines, 1) +
                         "\n    while True:\n" +
+                        "        if rcu.GetRightButton():\n" +
+                        "            return\n" +
                         "        if rcu.GetLeftButton():\n" +
                         ind(reset, 3) +
                         "\n" +
@@ -3338,7 +3430,9 @@ def servo_release(kind):
                         `    rcu.SetDisplayStringXY(${BADGE_X}, 6, "    ", _UI_C_BAD, 0x0000, 0)`,
                     ];
 
-                    const footTip = btn ? "左键 清零 · 点按钮巡线" : "左键 编码清零";
+                    // 底栏提示：右键 = 退出（两个版本都是死循环，必须留出口）。
+                    //   带巡线时「点按钮巡线」由按钮上的文字自己说明，底栏不用重复。
+                    const footTip = "左键清零 · 右键退出";
 
                     const initLines = reset.concat([
                         '_ui_head("马达编码")',
@@ -3372,7 +3466,9 @@ def servo_release(kind):
                             "        if _DRV_PID_OK == 1:\n" +
                             `            _ui_foot("${footTip}", ${SH})\n` +
                             "        else:\n" +
-                            `            _ui_foot("默认增益（没装PID巡线）", ${SH})\n` +
+                            // 没取到「设置PID」增益时底栏换成提示，但「右键退出」必须留着 ——
+                            //   否则这一版界面又变成一个没有出口的死循环。
+                            `            _ui_foot("默认增益 · 右键退出", ${SH})\n` +
                             `    rcu.SetLCDRectangle2(0, ${Y_RULE}, ${SW - 2}, 1, 1, _UI_LINE)\n` +
                             "    if on == 1:\n" +
                             `        _ui_btn(${BTN_X}, ${BTN_Y}, ${BTN_W}, ${BTN_H}, _UI_C_OK)\n` +
@@ -3401,11 +3497,14 @@ def servo_release(kind):
                     }
 
                     if (!drive) {
-                        // 面板外：独立死循环显示（老行为，一个字节都没变）
+                        // 面板外：独立死循环显示
+                        //   ★ 右键 = 退出（以前没有出口，只能去控制器强停程序）
                         Py.functionNames_["显示马达编码值"] =
                             "\ndef show_motor_code():\n" +
                             ind(initLines, 1) +
                             "\n    while True:\n" +
+                            "        if rcu.GetRightButton():\n" +
+                            "            return\n" +
                             "        if rcu.GetLeftButton():\n" +
                             ind(reset, 3) +
                             "\n        avg = int((motor.GetMotorCode(1) + motor.GetMotorCode(2)) / 2)\n" +
@@ -3441,6 +3540,11 @@ def servo_release(kind):
                         "    _run = 0\n" +
                         "    _tick = 0\n" +
                         "    while True:\n" +
+                        // ★ 右键 = 退出。正在巡线时先停车再退，不能把车留在跑着的状态。
+                        "        if rcu.GetRightButton():\n" +
+                        "            if _run == 1:\n" +
+                        "                _drv_stop()\n" +
+                        "            return\n" +
                         "        if rcu.GetLeftButton():\n" +
                         ind(reset, 3) +
                         "\n" +
@@ -4002,7 +4106,7 @@ def servo_release(kind):
                 {
                     opcode: "block_RecActionQmZxNvRbLhJd",
                     blockType: "command",
-                    // E008 == 23 才启用，其他值这个积木什么都不做（不画屏）。
+                    // 拖进程序就生效，不需要 E008。
                     // 每做完一步动作点一次「记录动作」，全部跑完点「完成」看汇总。
                     // 舵机端口 0 = 不记录（只记编码和转角）。
                     text: "动作记录 舵机端口 [AR_SERVO]",

@@ -373,6 +373,12 @@ def mc_line_dist(speed, dist):
     mc_lastdir = 0.0
     if dist <= 0:
         return
+    # 速度填 0 / 负数时必须直接退出：
+    #   mc_line_step 的输出是 mc_set4(speed+out, speed-out, ...)，
+    #   speed=0 时只剩 PD 的 out 在驱动四轮 -> 车不往前走、原地打转，
+    #   而且编码不增长，要白等到超时才停。
+    if speed <= 0:
+        return
     mc_zero_code()
     guard = 3.0 + dist * 1.5
     t0 = time.time()
@@ -388,6 +394,8 @@ def mc_line_to(sensor, speed):
     global mc_lasterr, mc_lastdir
     mc_lasterr = 0.0
     mc_lastdir = 0.0
+    if speed <= 0:
+        return          # 同上：速度 0 会让车原地打转，别白等 20 秒
     t0 = time.time()
     while True:
         if mc_sensor(sensor) > 0:

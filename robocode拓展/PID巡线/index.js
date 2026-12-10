@@ -517,6 +517,8 @@ _level_now   = -1        # 本周期实际使用的电平；-1 = 本周期还没
 #  误差只有 7 个离散值（-99 -66 -33 0 +33 +66 +99），过弯是一跳一跳纠正的。
 #  循迹卡本来就能读每路的模拟值（trace.GetTraceV2I2C，0~4095，官方文档确认），
 #  用它做加权，误差变成连续值，过弯平滑得多。
+#  ★ 读的时候 mode 必须写 20 + 通道号（官方块就是这么生成的），
+#    传 1~7 读回来全是 0，会静默退回二值，看起来「没生效」。
 #
 #    PID_TRACE_ANALOG = 1  用模拟值（默认）：直道自动退回二值、弯道用连续值
 #                     = 0  只用二值（老行为）
@@ -539,7 +541,12 @@ def trace_refresh():
     lo = 4095
     hi = 0
     for i in range(1, 8):
-        v = trace.GetTraceV2I2C(PID_TRACE_PORT, i)
+        # ★ 模拟值寄存器 = 20 + 通道号。
+        #   官方块 GetTraceV2I2C 就是按 mode = 20 + 通道 生成的；
+        #   直接传 1~7 是无效寄存器，读回来全是 0 ——
+        #   极差恒为 0，_trace_ok 永远是 False，等于模拟值一直没生效、
+        #   全程跑在数字量兜底上（精度白瞎了）。
+        v = trace.GetTraceV2I2C(PID_TRACE_PORT, 20 + i)
         if v < 0:
             v = 0
         elif v > 4095:
@@ -2090,6 +2097,10 @@ def turn_bmz(spl, spr, bmp):
     #   原地转时两轮一正一负，平均会互相抵消（甚至恒等于 0），永远停不下来。
     #   转弯要的是「外侧轮转够了」，所以取两轮里较大的那个。
     # 两轮都为 0 时必须挡住：车不动 -> 编码不变 -> while 死循环
+    # 停滞保护：编码值连续 PID_GO_TIMEOUT 秒（默认 3 秒）没有增长，
+    #   就判定车转不动了（电机堵转 / 轮子顶住 / 编码器没接上 / 车身卡在道具上），
+    #   双短声报警后停车退出，让主程序继续走下一条积木，不会把整场比赛卡死。
+    #   只要车还在转，哪怕转得很慢也不会被这个保护打断（和 go_straight 同一套逻辑）。
     target = math.fabs(bmp)
     if target == 0 or (spl == 0 and spr == 0):
         return
@@ -2097,14 +2108,23 @@ def turn_bmz(spl, spr, bmp):
     motor.SetMotorCode(1)
     motor.SetMotorCode(2)
     # 也要过 dead_zone：如果用户填的速度落在电机死区里（比如死区 10、速度填 5），
-    # 电机不会转 -> 编码不增加 -> while 永远出不来
+    # dead_zone() 会把它线性抬到死区以上，所以电机一定会转 —— 这条由 dead_zone 兜住。
     prev1 = 0.0
     prev2 = 0.0
+    prev_gone = 0.0
+    t0 = time.time()
     while True:
         c1 = math.fabs(motor.GetMotorCode(1))
         c2 = math.fabs(motor.GetMotorCode(2))
         gone = c1 if c1 > c2 else c2
         if gone > target:
+            break
+        # ★ 停滞判断放在取 step 之前，且用「历史最大值」比，避免两轮交替抖动时误判
+        if gone > prev_gone:
+            prev_gone = gone
+            t0 = time.time()            # 有进展 -> 重新计时
+        elif PID_GO_TIMEOUT > 0 and time.time() - t0 > PID_GO_TIMEOUT:
+            _stall_beep()               # 双短声报警，下面照常停车
             break
         step = gone - (prev1 if prev1 > prev2 else prev2)   # 本周期走过的编码值
         prev1 = c1
@@ -2178,6 +2198,20 @@ def turn_bmz(spl, spr, bmp):
 #                （倒退巡线时左右修正方向是反的，会越走越偏）
 # 量距离     :  wheel_dist()  = 两轮编码绝对值的平均，三个「走距离」类积木都用它
 #                （只读左轮会因打滑 / 曲线偏差而失准，单轮卡住还会死循环）
+#
+# ---------------- 没有挂积木的内部函数（手写 Python 时才用得上） ----------------
+#  下面这些函数现在没有任何积木会生成调用，静态检查会报「定义了没被调用」。
+#  它们是留给「在程序里直接手写一行 Python」用的，不是漏掉的积木：
+#    go_stalled()          上一次「走距离」是不是被停滞保护提前结束的
+#                          正常走完 False / 电机堵转·轮子被卡·编码器没插 True
+#    clear_pid_override()  撤掉「设置PID Kp Ki Kd」的覆盖值，回到六组默认表
+#    learn_cz(0 / 1)       手动示教 4 光电：0 = 底色光值，1 = 压线光值
+#                          （正常做法是用「数据测试」的场地学习，不用手写这个）
+#    xunxian_shoot(v, n)   冲过路口。积木已取消，功能由「路口类型 = +冲出」覆盖
+#    cz_sat(i)             旧版 4 光电饱和判定，已被 cz_lost / cz_near_bg 取代
+#    param_idx()           旧版参数组下标，apply_param() 里已经内联算过一遍
+#  真要用 cz_sat / param_idx 的话先确认它们的口径还和现在的 apply_param() 一致，
+#  否则会拿到和实际生效值不一样的组号。
 # 路口停     :  xunxian_stop_junction(速度, 路口类型, 调整编码值, 是否对齐)
 #                路口类型 1左 2右 3T / 4左+冲出 5右+冲出 6T+冲出
 #                停稳之后顺序固定：先对齐（可选）再走调整编码值

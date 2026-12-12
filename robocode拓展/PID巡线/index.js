@@ -1843,12 +1843,28 @@ def find_line(dr, speed=0, limit=0):
         spl, spr = -v, v
     else:
         spl, spr = v, -v
+    last_dist = 0.0
+    t0 = time.time()
     while wheel_dist() < limit:
         _spin(spl, spr)
         if _see_line():
             speed_control(0, 0)
             rcu.SetWaitForTime(0.05)
             return True
+        # 停滞保护（和「走距离」「转角度」同一套口径）：
+        #   编码值连续 PID_GO_TIMEOUT 秒没有增长 -> 车根本没转起来
+        #   （电机堵转 / 轮子被卡 / 编码器线没插），再转下去只会耗到比赛结束。
+        #   这里原来只有「最大转角」一条出口，编码器失效时是死循环。
+        if PID_GO_TIMEOUT > 0:
+            d = wheel_dist()
+            if d > last_dist:
+                last_dist = d
+                t0 = time.time()
+            elif time.time() - t0 > PID_GO_TIMEOUT:
+                speed_control(0, 0)
+                rcu.SetWaitForTime(0.05)
+                _stall_beep()
+                return False
     speed_control(0, 0)
     rcu.SetWaitForTime(0.05)
     _stall_beep()
@@ -1861,15 +1877,29 @@ def align_line(mode, speed=0, limit=0):
     #          3 = 两侧对齐（最左 + 最右同时压线）—— 在路口横线上摆正车身用这个
     #   返回 True = 对上了；False = 转满还没对上（已双短声）
     #
-    #  原理：探头阵列在车头。车头往右偏时阵列左端更靠前，会先碰到横线，
-    #        于是出现「左压、右不压」；这时左转（左轮后退）就能转回来。
+    #  原理：探头阵列在车头、和车身纵轴垂直。车头往右偏时阵列左端离横线更近，
+    #        会先碰到横线，于是出现「左压、右不压」；这时左转（左轮后退）就能转回来。
     #        所以规则就一句话：哪一侧已经压线，就往那一侧转（把车身拉回来）。
     #        ★ 这一句以前写成了「哪一侧没压线就往哪一侧转」，方向正好反了，
     #          两侧对齐时会越转越偏、一直转到转角上限然后双短声。
-    #          现在按物理推导修正，并留了 PID_ALIGN_FLIP 供传感器装反时整体翻转。
+    #          现在按物理推导修正（几何仿真实测：8° -> 3.5°、15° -> 3.3° 收敛；
+    #          反方向则 8° -> 37° 发散），并留了 PID_ALIGN_FLIP 供阵列装反时整体翻转。
+    #
+    #  ★ 关于「只对左边 / 只对右边」：这两个模式统一按「两侧都压线」执行。
+    #    原因：纯数字量传感器下，单看一侧压不压线判不出车身往哪边歪 ——
+    #      「左端压线」既可能是车头偏右（左端先碰到线），
+    #      也可能是车头偏左但阵列已经越过横线（左端还压在线上）。
+    #    两种情况的修正方向正好相反，靠一侧的信息无法区分。
+    #    以前的写法是固定朝一侧转，几何仿真实测：车往反侧歪时会转 168°
+    #    （-8° 转到 -176°）才碰到线，在赛道上等于把车掉了个头；
+    #    朝正确一侧歪时又会在 0 拍直接返回 True，一下都不修正。
+    #    改成两侧判据后，两个模式都只会往「更正」的方向收，最坏情况是
+    #    「两侧都不在线上」直接放弃（返回 False + 双短声），不会掉头。
     mode = int(mode)
     if mode < 1 or mode > 3:
         return False
+    if mode != 3:
+        mode = 3
     if speed <= 0:
         speed = PID_ALIGN_SP
     if limit <= 0:
@@ -1879,6 +1909,8 @@ def align_line(mode, speed=0, limit=0):
     motor.SetMotorCode(1)
     motor.SetMotorCode(2)
     v = math.fabs(speed)
+    last_dist = 0.0
+    t0 = time.time()
     while wheel_dist() < limit:
         if use_trace():
             refresh_level()
@@ -1896,6 +1928,19 @@ def align_line(mode, speed=0, limit=0):
             rcu.SetWaitForTime(0.05)
             _stall_beep()
             return False
+        # 停滞保护（和「走距离」「转角度」同一套口径）：
+        #   编码值连续 PID_GO_TIMEOUT 秒没有增长 -> 车根本没转起来，转下去也白转。
+        #   原来只有「最大转角」一条出口，编码器失效时是死循环。
+        if PID_GO_TIMEOUT > 0:
+            d = wheel_dist()
+            if d > last_dist:
+                last_dist = d
+                t0 = time.time()
+            elif time.time() - t0 > PID_GO_TIMEOUT:
+                speed_control(0, 0)
+                rcu.SetWaitForTime(0.05)
+                _stall_beep()
+                return False
         if mode == 1:
             go_left = True
         elif mode == 2:

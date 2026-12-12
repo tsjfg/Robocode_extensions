@@ -343,7 +343,7 @@ _DRV_I_LIM    = 1000.0   # 积分限幅（和 PID巡线 一致）
 _DRV_PID_OK   = 0        # 1 = 增益是从 PID巡线 那边拿的
 _DRV_ON       = 50       # 循迹卡黑度门槛（和 PID巡线 一致）
 _DRV_CONTRAST = 300      # 循迹卡极差门槛（同上）
-_DRV_WHITE    = 0        # 0 黑线 / 1 白线
+_DRV_WHITE    = 0        # 内部标志：1 = 白线，0 = 黑线（由 _drv_cfg 按下拉的 0=白/1=黑 换算）
 _DRV_MODE     = 0        # 0 未定 / 4 4 光电 / 7 循迹卡
 _DRV_CZ_V     = [-1.0, -1.0, -1.0, -1.0]   # 每路「压线光值」
 _DRV_CZ_S     = [1.0, 1.0, 1.0, 1.0]       # 每路黑白差（带符号）
@@ -608,16 +608,19 @@ def _drv_clamp(v):
     return int(v)
 
 
-def _drv_cfg(white):
+def _drv_cfg(line):
     # 设定线色 + 取增益 + 重算「压线光值」。
+    #   line 直接用下拉的值：0 = 白线，1 = 黑线（全平台统一这个约定）。
+    #   内部标志 _DRV_WHITE 仍然按「1 = 白线」写，这里换算一次，
+    #   下面所有判断都不用动 —— 改约定只改这一处，不会再漏掉某个分支。
     # ★ 线色必须在函数里改，不能在外面写 _DRV_WHITE = 1 ——
     #   Python 里函数内赋值只会造一个局部变量，全局的还是 0，
     #   白线赛道上归一化方向就反了（车朝线的反方向拐）。
     global _DRV_WHITE
-    if white == 1:
-        _DRV_WHITE = 1
+    if line == 1:
+        _DRV_WHITE = 0          # 黑线
     else:
-        _DRV_WHITE = 0
+        _DRV_WHITE = 1          # 白线
     _drv_take_pid()
     _drv_prep()
 
@@ -2561,6 +2564,12 @@ def _tune_loop(amp, tmax, base, sh):
     tick = 0
     t_next = 200
     bad = ""
+    # 误差落在正 / 负半边的拍数。线色选反时误差符号整体翻转 -> 输出变成正反馈
+    #   -> 车只会朝一边跑，误差从头到尾同号，永远等不到换向。
+    #   用这两个计数把「线色反了」和「参数不合适」区分开：
+    #   前者给「加长最长时间」的建议是永远修不好的，必须直接点出来。
+    pos_n = 0
+    neg_n = 0
 
     while tick < max_tick:
         tick = tick + 1
@@ -2603,6 +2612,11 @@ def _tune_loop(amp, tmax, base, sh):
         a = math.fabs(err)
         if a > peak_all:
             peak_all = a
+        # 只统计超出滞环的拍，避开零附近的抖动
+        if err > _TUNE_HYST:
+            pos_n = pos_n + 1
+        elif err < -_TUNE_HYST:
+            neg_n = neg_n + 1
         # 4 光电摆到线边缘时 |误差| 会瞬间擦到 98~100，单拍就判失败太容易误杀；
         # 连续 25 拍（约 0.15 秒）都这么大，才是真的冲出去了
         if a > _TUNE_MAX_A:
@@ -2680,6 +2694,20 @@ def _tune_loop(amp, tmax, base, sh):
             _TUNE_DIAG = _tune_diag()
         return False
     if len(periods) < 3:
+        # ★ 先判「误差是不是一直同一边」。
+        #   线色选反的时候误差符号整体翻转，输出变成正反馈：车一路朝外跑，
+        #   误差从头到尾同号，一个周期都摆不出来。这种情况报「摆动没稳定 /
+        #   加长最长时间」是彻底误导 —— 用户照着调永远修不好。
+        #   正常摆动的车一定左右来回，两侧拍数大致相当（0.35 ~ 0.65）。
+        side = pos_n + neg_n
+        if side > 40:
+            one = pos_n if pos_n > neg_n else neg_n
+            if one * 100 > side * 90:
+                # 文案长度按 240 宽屏算过：「原因 」占 40px，正文最多 12 个汉字
+                _TUNE_WHY = "线色可能选反"
+                _TUNE_DIAG = ("正" + str(pos_n) + "拍 负" + str(neg_n) +
+                              "拍 没换向")
+                return False
         if peak_all < _TUNE_MIN_A:
             _TUNE_WHY = "幅值太小 车没摆起来"
         else:
@@ -2756,6 +2784,8 @@ def _tune_advice(why):
         return "加大振幅 或 提高速度"
     if why == "摆动没稳定":
         return "加长最长时间 或 降低速度"
+    if why == "线色可能选反":
+        return "把下拉线色改对再试"
     if why == "周期太短 是抖振不是振荡":
         return "降低速度 让摆幅变大"
     if why == "没有场地学习数据":
@@ -2823,17 +2853,17 @@ def _tune_show(sh, hold):
         _tune_hold()
 
 
-def autotune_pid(spd, amp, tmax, white, sh, hold):
+def autotune_pid(spd, amp, tmax, line, sh, hold):
     # 积木入口。
     #   spd   = 整定时的基础速度（建议填比赛速度）
     #   amp   = 差速振幅
     #   tmax  = 最长秒数
-    #   white = 1 白线 / 0 黑线
+    #   line  = 0 白线 / 1 黑线（全平台统一这个约定，内部 _TUNE_WHITE 仍是 1 = 白线）
     global _TUNE_WHITE, _TUNE_WHY, _TUNE_DIAG, _TUNE_OK, _TUNE_TICKS, _TUNE_NPER
-    if white == 1:
-        _TUNE_WHITE = 1
+    if line == 1:
+        _TUNE_WHITE = 0         # 黑线
     else:
-        _TUNE_WHITE = 0
+        _TUNE_WHITE = 1         # 白线
 
     if spd < 20:
         spd = 20
@@ -3362,10 +3392,11 @@ def servo_release(kind):
                     const btn = drive && !inPanel();
 
                     // 线色只影响 4 光电的归一化方向（循迹卡重心法黑白通用）
-                    const white =
-                        String(block.getFieldValue("DRV_COLOR") || "0") === "1"
-                            ? "1"
-                            : "0";
+                    //   lineVal 直接就是下拉的值：0 = 白线，1 = 黑线
+                    const lineVal =
+                        String(block.getFieldValue("DRV_COLOR") || "1") === "0"
+                            ? "0"
+                            : "1";
 
                     const isM6 =
                         TeStQmZxNvRbLhJdWkCpBlock._detectDevice() === "M6";
@@ -3535,7 +3566,7 @@ def servo_release(kind):
                         // 带巡线时静态画面全交给 _mc_btn 画（它会清屏重绘），
                         // 这里只做一次编码清零，省一遍画了马上被盖掉的绘制
                         ind(reset, 1) +
-                        `\n    _drv_cfg(${white})\n` +
+                        `\n    _drv_cfg(${lineVal})\n` +
                         "\n    _mc_btn(0)\n" +
                         "    _run = 0\n" +
                         "    _tick = 0\n" +
@@ -3777,6 +3808,18 @@ def servo_release(kind):
                     L.push(I + "            if _p_d < _p_best:");
                     L.push(I + "                _p_best = _p_d");
                     L.push(I + "                _p_sel = _p_i + 1");
+                    // ★ 点空白处（标题栏 / 屏幕边缘）不执行任何任务。
+                    //   只按「最近格子」判的话，最下面那条标题栏离最下排格子最近：
+                    //   E6 上点「点击执行」那行字（y≈300）会选中任务7，
+                    //   点右下角会选中任务8 —— 而任务8 是「全部执行」，
+                    //   手指碰一下整台车就动起来了。这里再按格子矩形兜一道。
+                    L.push(I + "        if _p_sel > 0:");
+                    L.push(I + "            _p_r = _p_rects[_p_sel - 1]");
+                    L.push(
+                        I +
+                            "            if _p_x < _p_r[0] - 8 or _p_x > _p_r[0] + _p_r[2] + 8 or _p_y < _p_r[1] - 8 or _p_y > _p_r[1] + _p_r[3] + 8:"
+                    );
+                    L.push(I + "                _p_sel = 0");
                     L.push(I + "        _p_live = []");
                     L.push(I + "        rcu.SetLCDClear(0x0000)");
                     L.push(I + "        if _p_sel == _p_n:");
@@ -3905,9 +3948,9 @@ def servo_release(kind):
                     }
                     if (!secs) secs = "6";
 
-                    // 0 = 黑线  1 = 白线
-                    const white = String(
-                        block.getFieldValue("TUNE_COLOR") || "0"
+                    // 0 = 白线  1 = 黑线（全平台统一）
+                    const lineVal = String(
+                        block.getFieldValue("TUNE_COLOR") || "1"
                     );
 
                     // 屏高：M6 是 240，E6/E7 是 320，用来算结果显示的起始纵坐标
@@ -3930,7 +3973,7 @@ def servo_release(kind):
                         ", " +
                         secs +
                         ", " +
-                        white +
+                        lineVal +
                         ", " +
                         sh +
                         ", " +
@@ -4059,7 +4102,14 @@ def servo_release(kind):
                         ];
                         for (let i = 2; i <= 8; i++) {
                             if (i === n) {
-                                arr.push("任务" + i + " · 全部执行");
+                                // ★ 最后一格是「全部执行」按钮，不是写积木的地方。
+                                //   往里面放积木，会在任务1~N-1 全跑完之后再多跑一段，
+                                //   和「点一下就按顺序跑完所有任务」的预期不符。
+                                //   标签上直接写出来，比事后看文档管用。
+                                //   E6/E7 是 8 格 -> 任务8；M6 是 6 格 -> 任务6。
+                                arr.push(
+                                    "任务" + i + " · 全部执行（本格别放积木）"
+                                );
                             } else if (i > n) {
                                 arr.push("任务" + i + " · 当前控制器不使用");
                             } else {
@@ -4067,7 +4117,7 @@ def servo_release(kind):
                             }
                         }
                         arr.push(
-                            "点击任务格执行；最后一格按顺序执行前面所有任务，带显示积木的任务会独占屏幕"
+                            "点击任务格执行；最后一格是「全部执行」按钮，那一格不要放积木；带显示积木的任务会独占屏幕"
                         );
                         return arr;
                     })(),
@@ -4099,7 +4149,9 @@ def servo_release(kind):
                         DRV_COLOR: {
                             type: ArgumentType.STRING,
                             menu: "menu_tune_color",
-                            defaultValue: "0",
+                            // 默认黑线（值 1）。0 = 白线 / 1 = 黑线，
+                            // 和 PID巡线 的「初始化 巡线颜色」默认值一致
+                            defaultValue: "1",
                         },
                     },
                 },
@@ -4137,7 +4189,8 @@ def servo_release(kind):
                         TUNE_COLOR: {
                             type: ArgumentType.STRING,
                             menu: "menu_tune_color",
-                            defaultValue: "0",
+                            // 默认黑线（值 1）。0 = 白线 / 1 = 黑线
+                            defaultValue: "1",
                         },
                         TUNE_SPD: {
                             type: ArgumentType.NUMBER,
@@ -4303,14 +4356,17 @@ def servo_release(kind):
     }
 
     menu_tune_color() {
+        // ★ 全平台统一：0 = 白线，1 = 黑线（和 PID巡线 的「初始化 巡线颜色」一致）
+        //   显示顺序仍是「黑线 / 白线」，只是把值改成和 PID巡线 一样，
+        //   这样两边生成的代码里同一个数字代表同一种线。
         return [
             {
                 text: "黑线",
-                value: "0",
+                value: "1",
             },
             {
                 text: "白线",
-                value: "1",
+                value: "0",
             },
         ];
     }

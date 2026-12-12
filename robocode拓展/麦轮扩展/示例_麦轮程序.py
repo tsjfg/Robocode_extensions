@@ -1,7 +1,11 @@
 # 等效示例：图形化程序生成的 Python 代码长这样
 # 对应积木：初始化 -> 转向修正 -> 四轮方向 -> 走距离 -> 横移 -> 斜走
-#           -> 转角度 -> 巡线 -> 巡线到探头 -> 停车
+#           -> 转角度 -> 巡线距离 -> 巡线遇路口停 -> 停车
+#
+# 线色约定：0 = 白线，1 = 黑线（和 PID巡线 / 数据测试 统一）
+# 电机函数在 motor 模块里（rcu 没有 SetMotor），「初始化」积木会自动 import motor
 import rcu
+import motor
 import trace
 import math
 import time
@@ -14,12 +18,19 @@ mc_ppc = 19.1
 mc_turn_c = 0.105
 mc_min_spd = 10
 mc_wheel_dir = [1, 1, 1, 1]
-mc_inv = 0
+mc_inv = 1
 mc_port = 1
 mc_lasterr = 0.0
 mc_lastdir = 0.0
 mc_kp = 8.0
 mc_kd = 3.0
+mc_last_v = 0
+mc_lvl_cache = -1
+mc_junc_last = 0
+mc_junc_edge = 1
+mc_junc_hold = 3
+mc_junc_max = 20.0
+mc_junc_stall = 3.0
 
 # ============================================================
 #  麦轮底盘运行时
@@ -42,7 +53,7 @@ mc_kd = 3.0
 def mc_setup(d, b, inv):
     # d = 轮直径 cm（60mm 的轮子填 6），内部换算半径
     # b = 轮距 cm（左右轮中心距）
-    # inv = 线色，0 黑线 / 1 白线（只在整排读不出线时兜底用）
+    # inv = 线色，0 白线 / 1 黑线（全平台统一；只在整排读不出线时兜底用）
     global mc_wheel_r, mc_wheel_b, mc_inv, mc_ppc, mc_turn_c
     global mc_lasterr, mc_lastdir
     mc_wheel_r = float(d) / 2.0
@@ -80,7 +91,7 @@ def mc_apply(i, spd):
         v = 100
     if v < -100:
         v = -100
-    rcu.SetMotor(i + 1, v)
+    motor.SetMotor(i + 1, v)
 
 
 def mc_set4(a, b, c, d):
@@ -95,20 +106,20 @@ def mc_stop():
 
 
 def mc_zero_code():
-    rcu.SetMotorCode(1)
-    rcu.SetMotorCode(2)
-    rcu.SetMotorCode(3)
-    rcu.SetMotorCode(4)
+    motor.SetMotorCode(1)
+    motor.SetMotorCode(2)
+    motor.SetMotorCode(3)
+    motor.SetMotorCode(4)
 
 
 def mc_dist_cm():
     # 四轮编码绝对值的平均，换算成 cm（倒着走也是正数）
     if mc_ppc <= 0:
         return 0.0
-    c1 = rcu.GetMotorCode(1)
-    c2 = rcu.GetMotorCode(2)
-    c3 = rcu.GetMotorCode(3)
-    c4 = rcu.GetMotorCode(4)
+    c1 = motor.GetMotorCode(1)
+    c2 = motor.GetMotorCode(2)
+    c3 = motor.GetMotorCode(3)
+    c4 = motor.GetMotorCode(4)
     if c1 < 0:
         c1 = -c1
     if c2 < 0:
@@ -147,24 +158,90 @@ def mc_lvl(v):
     return 0
 
 
-def mc_sensor(n):
-    # 灰度探头第 n 路：1 = 压线
-    n = int(n)
-    if n < 1:
-        n = 1
-    if n > 7:
-        n = 7
-    v = mc_trace()
-    lv = mc_lvl(v)
-    if lv < 0:
-        # 判不出就按「线色」兜底
-        if mc_inv > 0:
-            lv = 0
+def mc_bit(v, ch):
+    # 第 ch 路读到的是 1 还是 0
+    return (v >> (ch - 1)) & 1
+
+
+def mc_level_cached(v):
+    # 压线电平（0 / 1），带缓存 —— 路口判定必须靠它。
+    #   mc_lvl() 在「整排读数完全一致」时返回 -1，而路口正好就是这种情况
+    #   （横线把 7 路全盖住），拿不到电平就没法判路口。
+    #   更新规则和 PID巡线 的 trace_level() 一致：
+    #     少数派 1~3 路读到 1 -> 电平 1
+    #     多数派 5~6 路读到 1 -> 电平 0
+    #     0 / 4 / 7 路判不出       -> 不更新，沿用上一次
+    global mc_lvl_cache
+    c = 0
+    i = 0
+    while i < 7:
+        if ((v >> i) & 1) == 1:
+            c = c + 1
+        i = i + 1
+    if c >= 1 and c <= 3:
+        mc_lvl_cache = 1
+    elif c >= 5 and c <= 6:
+        mc_lvl_cache = 0
+    if mc_lvl_cache < 0:
+        # 开机还没判过：按线色兜底
+        #   黑线(mc_inv=1) 按「1 = 压线」猜，白线(mc_inv=0) 按「0 = 压线」猜
+        if mc_inv == 1:
+            mc_lvl_cache = 1
         else:
-            lv = 1
-    if ((v >> (n - 1)) & 1) == lv:
+            mc_lvl_cache = 0
+    return mc_lvl_cache
+
+
+def mc_junc(v, lv, jtype):
+    # 是不是 jtype 这种路口：1 左 / 2 右 / 3 T
+    #   判据和 PID巡线 的 junction_detect() 完全一致：
+    #     1) 阵列正中心必须压线 —— 真路口是「横线 + 主线」同时存在；
+    #        虚线段整体偏到一侧时最外侧虽然压线，但正中心是空的，不该停
+    #     2) 要判的那一侧，最外连续 k 路必须都压线
+    #     3) 另一侧不能「全压」—— 全压就是 T，不是单侧路口
+    k = mc_junc_edge
+    if k < 1:
+        k = 1
+    if k > 3:
+        k = 3
+    if mc_bit(v, 4) != lv:
+        return 0
+    if jtype == 1 or jtype == 3:
+        i = 0
+        while i < k:
+            if mc_bit(v, i + 1) != lv:
+                return 0
+            i = i + 1
+    if jtype == 2 or jtype == 3:
+        i = 0
+        while i < k:
+            if mc_bit(v, 7 - i) != lv:
+                return 0
+            i = i + 1
+    if jtype == 1:
+        i = 0
+        while i < k:
+            if mc_bit(v, 7 - i) != lv:
+                return 1
+            i = i + 1
+        return 0
+    if jtype == 2:
+        i = 0
+        while i < k:
+            if mc_bit(v, i + 1) != lv:
+                return 1
+            i = i + 1
+        return 0
+    return 1
+
+
+def mc_any_junc(v, lv):
+    # 三种路口里任意一种成立就算「正压在路口上」
+    if mc_junc(v, lv, 1):
         return 1
-    return 0
+    if mc_junc(v, lv, 2):
+        return 1
+    return mc_junc(v, lv, 3)
 
 
 def mc_coef(angle):
@@ -305,11 +382,23 @@ def mc_set_line(kp, kd):
 
 def mc_line_err(v):
     # 7 路加权位置：S1..S7 -> -3..+3，0 = 正中（负 = 线在左边）
-    #   整排读不出线时，按上次的方向给个满偏，车还能拐回来
+    #   整排读数完全一样时有两种情况，必须分开处理：
+    #     a) 7 路全压线（路口横线）-> 用缓存电平算，重心正好落在正中 -> 直着过路口
+    #     b) 7 路全不压线（冲出赛道）-> 按上次的方向给满偏，车还能拐回来
+    #   以前一律按 (b) 处理，结果车一到路口就朝上次的方向猛拐 ——
+    #   加了路口判定之后这个毛病会直接导致「停不到路口」，必须分开。
     global mc_lastdir
     lv = mc_lvl(v)
     if lv < 0:
-        return mc_lastdir * 3.5
+        lv = mc_level_cached(v)
+        c = 0
+        i = 0
+        while i < 7:
+            if ((v >> i) & 1) == lv:
+                c = c + 1
+            i = i + 1
+        if c == 0:
+            return mc_lastdir * 3.5
     s = 0
     n = 0
     i = 1
@@ -331,9 +420,13 @@ def mc_line_err(v):
 def mc_line_step(speed):
     # 巡线一拍：7 路加权位置做误差，PD 输出叠加到左右两侧
     #   10ms 固定周期，kd 才稳
-    global mc_lasterr
+    #   本拍的 8 路位图存进 mc_last_v：路口判定要用同一拍的数据，
+    #   再读一次 I2C 会让周期翻倍（10ms -> 20ms），KD 直接失准
+    global mc_lasterr, mc_last_v
     rcu.SetWaitForTime(0.01)
-    e = mc_line_err(mc_trace())
+    v = mc_trace()
+    mc_last_v = v
+    e = mc_line_err(v)
     out = mc_kp * e + mc_kd * (e - mc_lasterr)
     mc_lasterr = e
     # 限幅：转向不能把整台车的速度吃掉
@@ -358,6 +451,12 @@ def mc_line_dist(speed, dist):
     mc_lastdir = 0.0
     if dist <= 0:
         return
+    # 速度填 0 / 负数时必须直接退出：
+    #   mc_line_step 的输出是 mc_set4(speed+out, speed-out, ...)，
+    #   speed=0 时只剩 PD 的 out 在驱动四轮 -> 车不往前走、原地打转，
+    #   而且编码不增长，要白等到超时才停。
+    if speed <= 0:
+        return
     mc_zero_code()
     guard = 3.0 + dist * 1.5
     t0 = time.time()
@@ -368,23 +467,107 @@ def mc_line_dist(speed, dist):
     mc_stop()
 
 
-def mc_line_to(sensor, speed):
-    # 巡线到指定探头压线停（20 秒超时保命）
+def mc_junc_leave(speed):
+    # 车正压在路口横线上时，先巡线开出去：
+    #   往前走，直到连续 mc_junc_hold 拍都判不出任何路口为止。
+    #   返回 True = 确实开出去过。
+    #   解决的就是「连着两块『巡线遇路口停』选同一种路口，同一个路口被停两次」：
+    #     第一块停在右路口 -> 车还压在横线上 -> 第二块一进循环判定立刻成立 ->
+    #     攒够拍数又「停」一次，车几乎没动。
     global mc_lasterr, mc_lastdir
     mc_lasterr = 0.0
     mc_lastdir = 0.0
+    ok = 0
     t0 = time.time()
+    lastd = mc_dist_cm()
+    tmove = t0
     while True:
-        if mc_sensor(sensor) > 0:
-            break
-        if time.time() - t0 > 20.0:
-            break
         mc_line_step(speed)
+        v = mc_last_v
+        lv = mc_level_cached(v)
+        if mc_any_junc(v, lv):
+            ok = 0
+        else:
+            ok = ok + 1
+            if ok >= mc_junc_hold:
+                return True
+        # 保险丝 1：开出去最多花 mc_junc_max 秒（线太宽 / 一直报压线）
+        if time.time() - t0 > mc_junc_max:
+            return False
+        # 保险丝 2：卡住（编码值不增长）
+        d = mc_dist_cm()
+        if d > lastd + 0.1:
+            lastd = d
+            tmove = time.time()
+        elif time.time() - tmove > mc_junc_stall:
+            return False
+
+
+def mc_line_junction(jtype, speed, out):
+    # 巡线，遇到指定路口停。
+    #   jtype 1 左路口 / 2 右路口 / 3 T路口（和 PID巡线 同号）
+    #   out   停稳后笔直冲出多少 cm（0 = 就停在路口横线上）
+    #   判定用「连续 mc_junc_hold 拍都命中」去抖：虚线段偏到一侧造成的误判
+    #   只持续一两拍，挡得住；真路口是连续横线，会一直命中（最多晚两拍停）。
+    global mc_lasterr, mc_lastdir, mc_junc_last
+    mc_lasterr = 0.0
+    mc_lastdir = 0.0
+    if speed <= 0:
+        # 速度 0 / 负数：mc_line_step 输出 speed±out 只剩 PD 在驱动四轮，
+        #   车不往前走、原地打转，编码不增长，要白等到超时
+        return
+    jt = int(jtype)
+    if jt < 1 or jt > 3:
+        jt = 1
+    # 上一块就是停在同一种路口上 -> 车正压着横线，先开出去
+    if mc_junc_last == jt:
+        mc_junc_leave(speed)
+    hold = 0
+    found = 0
+    t0 = time.time()
+    lastd = mc_dist_cm()
+    tmove = t0
+    while True:
+        mc_line_step(speed)
+        v = mc_last_v
+        lv = mc_level_cached(v)
+        if mc_junc(v, lv, jt):
+            hold = hold + 1
+            if hold >= mc_junc_hold:
+                found = 1
+                break
+        elif hold > 0:
+            # 漏一拍只减 1，不清零：车压在横线上时读数本来就会抖，
+            #   命中-漏一拍-命中 这种节奏如果清零，计数永远攒不够，
+            #   车会压着横线继续往前开
+            hold = hold - 1
+        # 保险丝 1：总时长（一直找不到目标路口）
+        if time.time() - t0 > mc_junc_max:
+            break
+        # 保险丝 2：卡住（编码值不增长）
+        d = mc_dist_cm()
+        if d > lastd + 0.1:
+            lastd = d
+            tmove = time.time()
+        elif time.time() - tmove > mc_junc_stall:
+            break
     mc_stop()
+    if out > 0:
+        # 冲出：笔直走 out 厘米，走完车已经离开横线，下一块正常找
+        mc_move(0, speed, out)
+        mc_junc_last = 0
+    elif found:
+        # 确实停在路口上，记下类型：下一块如果又选同一种路口，要先开出去
+        mc_junc_last = jt
+    else:
+        # 超时 / 卡住退出的：车不一定在路口上，别记 ——
+        #   记了会让下一块同类型的积木白跑一段「开出去」
+        mc_junc_last = 0
 
 def task1():
     # 初始化 轮直径 6 cm（60mm 的轮子）轮距 12 cm 线色 黑线
-    mc_setup(6, 12, 0)
+    #   线色：0 = 白线，1 = 黑线 —— 黑线填 1
+    mc_setup(6, 12, 1)
 
     # 设置转向修正 100 %
     mc_set_turn(100)
@@ -419,8 +602,16 @@ def task1():
     # 巡线距离 速度 40 距离 60  -> 边巡边走 60cm
     mc_line_dist(40, 60)
 
-    # 巡线到探头 S4 速度 40     -> 巡到第 4 路压线
-    mc_line_to(4, 40)
+    # 巡线遇路口停 速度 40 路口类型 左路口 冲出 0
+    #   -> 巡到左路口停，判定逻辑和 PID巡线 完全一致
+    mc_line_junction(1, 40, 0)
+
+    # 转角度 90 度 速度 50      -> 转过路口
+    mc_turn(90, 50)
+
+    # 巡线遇路口停 速度 40 路口类型 T路口 冲出 3
+    #   -> 巡到 T 路口，停稳后笔直再冲 3cm，彻底离开横线
+    mc_line_junction(3, 40, 3)
 
     # 停车
     mc_stop()

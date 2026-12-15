@@ -341,6 +341,7 @@ _DRV_OUT_MAX  = 100.0    # 修正量上限（装了 PID巡线 就换成它的 PI
 _DRV_INT      = 0.0      # 积分累计
 _DRV_I_LIM    = 1000.0   # 积分限幅（和 PID巡线 一致）
 _DRV_PID_OK   = 0        # 1 = 增益是从 PID巡线 那边拿的
+_DRV_OUT_OK   = 0        # 1 = 能用 PID巡线 的 slow_speed / dead_zone / speed_control
 _DRV_ON       = 50       # 循迹卡黑度门槛（和 PID巡线 一致）
 _DRV_CONTRAST = 300      # 循迹卡极差门槛（同上）
 _DRV_WHITE    = 0        # 内部标志：1 = 白线，0 = 黑线（由 _drv_cfg 按下拉的 0=白/1=黑 换算）
@@ -372,7 +373,7 @@ def _drv_take_pid():
     #
     # apply_param() 里还有 mode_refresh / enc_rate_init，都是幂等初始化，
     # 调一次不会有副作用；参数中途不会变，所以只在开始巡线时调一次。
-    global _DRV_KP, _DRV_KI, _DRV_KD, _DRV_OUT_MAX, _DRV_PID_OK
+    global _DRV_KP, _DRV_KI, _DRV_KD, _DRV_OUT_MAX, _DRV_PID_OK, _DRV_OUT_OK
     try:
         apply_param()
         _DRV_KP = PID_KP
@@ -382,12 +383,22 @@ def _drv_take_pid():
     except:
         # 没装 PID巡线 / 版本太老没有 apply_param：保持兜底值，照常能跑
         _DRV_PID_OK = 0
+        _DRV_OUT_OK = 0
         return 0
     # 限幅单独取：万一老版本没有 PID_MAX_OUT，不该把已经拿到的 Kp/Ki/Kd 一起丢掉
     try:
         _DRV_OUT_MAX = PID_MAX_OUT
     except:
         pass
+    # 输出路径要用 PID巡线 的 slow_speed / dead_zone（和真巡线发一样的指令）。
+    # 老版本可能没有这两个函数 —— 先探一下（两个都是纯计算，不动电机），
+    # 缺了就退回自带的 clamp，不至于直接抛 NameError 把程序打断。
+    try:
+        _drv_probe = slow_speed(50.0, 0.0, 0.0)
+        _drv_probe = dead_zone(50.0)
+        _DRV_OUT_OK = 1
+    except:
+        _DRV_OUT_OK = 0
     return 1
 
 
@@ -569,6 +580,25 @@ def _drv_err_trace():
             hi = v
     span = hi - lo
     if span < _DRV_CONTRAST:
+        # ★ 模拟值极差不够（全黑的路口横线 / 全白 / 线很淡）：
+        #   不能直接判脱线 —— 真 PID巡线 这时候是「退回二值」：
+        #   每路用控制器里的阈值（场地学习写的）判压不压线，再算重心。
+        #   路口横线上 7 路全压 -> 二值重心正好在中间 -> 直着开过去；
+        #   这里要是判脱线，车到路口就满舵乱拐，和真巡线完全不一样。
+        if _DRV_PID_OK == 1:
+            try:
+                refresh_level()          # 按整排多数派定「压线电平」
+                sv2 = 0.0
+                sw2 = 0.0
+                for i in range(1, 8):
+                    if on_line(i):
+                        sv2 = sv2 + 100.0
+                        sw2 = sw2 + 100.0 * (i - 4)
+                if sv2 >= 30.0:
+                    _DRV_LOST = 0
+                    return sw2 / sv2 * 33.0
+            except:
+                pass
         _DRV_LOST = 1
         return -_drv_lost_dir() * 100.0
     sv = 0.0
@@ -637,6 +667,13 @@ def _drv_reset():
     _DRV_WAS_LOST = 0
     _DRV_SIGN = 0
     _drv_take_pid()      # 每段开始时重取一次，中途改了「设置PID」也能跟上
+    if _DRV_OUT_OK == 1:
+        # 电压补偿基准：和真巡线一样每个动作开头读一次电池电压，
+        # 否则 PID_VOLT_K 还是上一次的值（或初始 1.0），掉压时两边速度对不上
+        try:
+            volt_update()
+        except:
+            pass
     _drv_prep()
 
 
@@ -648,6 +685,8 @@ def _drv_step(spd):
     global _DRV_LAST, _DRV_FIRST, _DRV_INT, _DRV_WAS_LOST, _DRV_SIGN
     e = _drv_err()
     lost = _DRV_LOST
+    d = 0.0
+    de = 0.0
 
     if lost == 1:
         # ---- 脱线：满舵朝最后一次误差方向找线，别让车直冲出赛道 ----
@@ -667,8 +706,10 @@ def _drv_step(spd):
         # 这个跳变不是真实的偏差变化率，叠进去车会抖一下
         if _DRV_FIRST == 1 or _DRV_WAS_LOST == 1:
             d = 0.0
+            de = 0.0
         else:
-            d = _DRV_KD * (e - _DRV_LAST)
+            de = e - _DRV_LAST
+            d = _DRV_KD * de
 
         out = _DRV_KP * e + _DRV_KI * _DRV_INT + d
         if out > _DRV_OUT_MAX:
@@ -680,9 +721,27 @@ def _drv_step(spd):
             _DRV_SIGN = 1
         elif e < -_DRV_SIGN_TH:
             _DRV_SIGN = -1
-    # 误差为正（线在左）-> 左轮减速右轮加速 -> 车向左拐
-    motor.SetMotor(1, _drv_clamp(spd - out))
-    motor.SetMotor(2, _drv_clamp(spd + out))
+    # ---- 输出 ----
+    # ★ 装了 PID巡线 就走它那套「大偏差降速 + speed_control（电压补偿 + 死区）」，
+    #   这样「显示马达编码值」的巡线 和 真 PID巡线 发出去的指令逐位一致。
+    #   以前这里只做 clamp：掉压到 6.5V 时真巡线会自动放大 1.23 倍，
+    #   这里不放大 -> 同一个速度填进两边，车跑得不一样快（实测 23/76 对 28/93）；
+    #   大弯里真巡线会降速（误差 84 时 -27/92），这里不降（-10/100）。
+    #   测出来的编码值要能直接填给「巡线距离」，两边就必须是同一套输出。
+    sp = spd
+    if _DRV_OUT_OK == 1:
+        # 降速只对 ±100 量纲的连续误差做：4 光电用二值兜底时误差只有
+        # -100 / 0 / +100 三档，降速会让车在全速和最低速之间来回跳
+        # （和 PID巡线 的 chai_zhi_xun_xian_once 判据一致）
+        if _drv_detect() == 7 or (_drv_norm(2) is not None and _drv_norm(3) is not None):
+            sp = slow_speed(sp, e, de)
+        # dead_zone 也必须跟着调：它在电压补偿之前先取整，
+        # 少这一步会差 1 个速度单位（int(a*K) 和 int(a)*K 不是一回事）
+        speed_control(dead_zone(sp - out), dead_zone(sp + out))
+    else:
+        # 没装 PID巡线：退回自带的 clamp，照常能跑
+        motor.SetMotor(1, _drv_clamp(sp - out))
+        motor.SetMotor(2, _drv_clamp(sp + out))
     if lost == 1:
         # 脱线这一拍不记误差：找回线时 e*0 不 > 0，积分从 0 重新开始
         #   （和 PID巡线 一致 —— 它脱线期间 _cz_last_err 也是 0）
@@ -1787,6 +1846,19 @@ def site_scan(group, seconds, hold, sh):
                 span = -span
             if span > _SITE_SPAN_MAX:
                 span = _SITE_SPAN_MAX
+            # ★ 还要保证「中点 ± 黑白差/2」不越出量程：
+            #   PID巡线 读回去是 压线值 = 中点 - span/2、底色值 = 中点 + span/2，
+            #   任一端越界它会把这一路整条判成「数据不自洽」直接丢掉，
+            #   4 光电就悄悄退回二值了（不报错，只是归一化没了）。
+            #   两头都饱和的探头最容易踩到：黑读 0、白读 4095 -> 中点≈2044、
+            #   span=4095 -> 压线值 = -3 < 0 -> 整路被丢。
+            lim = thr[j]
+            if 4095 - thr[j] < lim:
+                lim = 4095 - thr[j]
+            if lim < 0:
+                lim = 0
+            if span > lim * 2:
+                span = lim * 2
             rcu.SetData(_SITE_SPAN_BASE + i, span)
             sensor.SetLightSensorThreshold(i + 1, thr[j])
     if hold == 1:

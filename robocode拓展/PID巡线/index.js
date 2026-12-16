@@ -165,6 +165,7 @@ PID_GAP_T    = 0.5      # 时间兜底（秒）：编码值不增长（堵转 / 
 PID_GAP_SEE  = 150.0    # 循迹卡：黑度总和低于它继续按缺口处理（虚线边缘的残影不算重新压线）
 PID_GAP_SOFT_MM  = 12.0 # 重新压线后的「软修正」距离（mm）：这段里误差限幅、不算 D
 PID_GAP_SOFT_ERR = 30.0 # 软修正的误差限幅（±）：虚线边缘歪着压上来时先轻轻纠，别满舵甩
+PID_GAP_TURN_ERR = 75.0 # 循迹卡：丢线前误差超过它 = 线从阵列边缘滑出去（直角弯/急弯），不按缺口处理
 
 # ------- 虚线模式：自动降低增益（检测到缺口后自动进入，走完虚线自动退出）-------
 #  虚线是「一段有反馈、一段没反馈」的间歇控制，增益和阻尼要按缺口占空比重新配：
@@ -172,7 +173,9 @@ PID_GAP_SOFT_ERR = 30.0 # 软修正的误差限幅（±）：虚线边缘歪着�
 #  这里检测到缺口（gap_wait 生效）后自动把 Kp / Kd 乘上缩放系数，保持 PID_DASH_HOLD_MM，
 #  离开虚线（这么久没再遇到缺口）自动恢复原增益。
 #  ★ 只在虚线模式下缩放，实线 / 弯道 / 路口行为完全不变。
-PID_DASH_HOLD_MM      = 150.0  # 虚线模式保持距离（mm）：最后一次缺口之后这么久没再断线就退出
+PID_DASH_HOLD_MM      = 70.0   # 虚线模式保持距离（mm）：最后一次缺口之后这么久没再断线就退出
+                               #   必须 < 虚线后到直角弯的实线长度（10cm），弯道前恢复正常增益
+                               #   又必须 > 虚线周期（25+25=50mm），虚线中间不能退出
 PID_DASH_KP_SCALE_T   = 0.45   # 循迹卡虚线模式 Kp 缩放（0.8 -> 0.36）：弯道后带点航向差也拉得回来
 PID_DASH_KP_SCALE_4   = 0.125  # 4 光电虚线模式 Kp 缩放（0.8 -> 0.10）：误差是连续的，降得狠一点更稳
 PID_DASH_KD_SCALE     = 0.25   # 虚线模式 Kd 缩放（1.6 -> 0.40）
@@ -1186,7 +1189,9 @@ def gap_seen_small(err, lim):
 
 def gap_clear():
     # 重新压到线：结束这次缺口 / 脱线状态，并开启一小段「软修正」
-    if _gap_on[0] == 1 or _gap_bad[0] == 1:
+    #   ★ 只有「按缺口直行过」才开软修正；_gap_bad=1（判定不是缺口，比如直角弯
+    #     丢线）重新压线时不能限幅误差，否则拐弯拐不动
+    if _gap_on[0] == 1:
         _gap_soft[0] = 1
         _gap_soft_d0[0] = wheel_dist()
     _gap_on[0] = 0
@@ -1366,7 +1371,10 @@ def chai_zhi_xun_xian_once(su_du):
     if e2 is not None and e3 is not None and not lost_now and not quiet:
         both = (e2 <= PID_CZ_EDGE_ON and e3 <= PID_CZ_EDGE_ON)
         if _cz_both[0] == 1 and not both and (e2 >= PID_CZ_EDGE_OFF or e3 >= PID_CZ_EDGE_OFF):
-            edge = True
+            # 直角弯 / 横线（不在虚线模式时）：最外侧还压着线（横线横跨阵列）->
+            #   不是虚线边缘假误差，不按缺口直行（不然会在弯角处直行冲出去）
+            if _dash_until_d[0] > 0.0 or not (on_line(1) or on_line(4)):
+                edge = True
         _cz_both[0] = 1 if both else 0
     else:
         _cz_both[0] = 0
@@ -1378,7 +1386,13 @@ def chai_zhi_xun_xian_once(su_du):
         gap_wait()               # 刷进虚线模式，这一拍必按直行处理（不算真丢线，不对航向基准）
         gap_mode = True
     elif lost_now:
-        gap_mode = gap_wait()
+        # 直角弯 / 横线（不在虚线模式时）：P2/P3 离线，但最外侧还压着线（横线横跨阵列）->
+        #   不是虚线缺口，按脱线满舵找线（不然会直行冲过弯角）
+        if _gap_on[0] == 0 and _dash_until_d[0] <= 0.0 and (on_line(1) or on_line(4)):
+            _gap_bad[0] = 1
+            gap_mode = False
+        else:
+            gap_mode = gap_wait()
     if gap_mode:
         # ---- 虚线缺口：直行等线，不按脱线满舵 ----
         #   25mm 线段 + 25mm 间隔的虚线每一段间隔都会整排读不到线，
@@ -1539,7 +1553,16 @@ def xunxian_once(speed=None):
     is_gap = False
     soft = False
     if sum_v < PID_MIN_SUM or (sum_v < PID_GAP_SEE and (_gap_on[0] == 1 or _dash_until_d[0] > 0.0)):
-        gap_mode = gap_wait()
+        # 直角弯 / 横线（不在虚线模式时）：丢线时最外侧（第 1 / 第 7 路）还压着线
+        #   （横线横跨阵列），或者丢线前误差已经很大（线是从阵列边缘滑出去的）->
+        #   不是虚线缺口，按脱线满舵找线（不然会直行冲过弯角）
+        if _gap_on[0] == 0 and _dash_until_d[0] <= 0.0 and (
+                read_black(1) > 0 or read_black(7) > 0
+                or math.fabs(_pid_last_err) > PID_GAP_TURN_ERR):
+            _gap_bad[0] = 1
+            gap_mode = False
+        else:
+            gap_mode = gap_wait()
     else:
         gap_mode = False
     if gap_mode:

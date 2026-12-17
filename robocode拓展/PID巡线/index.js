@@ -166,6 +166,18 @@ PID_GAP_SEE  = 150.0    # 循迹卡：黑度总和低于它继续按缺口处理
 PID_GAP_SOFT_MM  = 12.0 # 重新压线后的「软修正」距离（mm）：这段里误差限幅、不算 D
 PID_GAP_SOFT_ERR = 30.0 # 软修正的误差限幅（±）：虚线边缘歪着压上来时先轻轻纠，别满舵甩
 PID_GAP_TURN_ERR = 75.0 # 循迹卡：丢线前误差超过它 = 线从阵列边缘滑出去（直角弯/急弯），不按缺口处理
+# ------- 锐角弯（出线方向 105~150°）：出线斜着扫过阵列 -------
+PID_WIDE_N      = 5     # 宽图案：同时压线路数达到它 = 出线斜着扫过阵列
+PID_WIDE_T      = 0.6   # 宽图案记忆时间（秒）：这段时间内整排丢线按拐角脱线处理
+PID_CORNER_ERR  = 15.0  # 宽图案重心偏差超过它才算偏向一侧（记下拐角方向）
+PID_CORNER_SP_ERR = 20.0 # 宽图案重心偏差超过它才启动拐角降速（横线/T 路口重心居中，不降速）
+PID_CORNER_SP   = 20    # 拐角降速：确认拐角后 CORNER_T 秒内的基础速度上限
+PID_CORNER_T    = 0.4   # 拐角降速保持时间（秒）
+PID_PIVOT_SP    = 30    # 拐角脱线：原地转找线的轮速
+PID_PIVOT_CTR   = 10.0  # 原地转时线回到中间（|误差| <= 它 且 压线量 >= PID_GAP_SEE）交回 PID
+PID_PIVOT_MIN   = 0.05  # 原地转至少转这么久才允许按居中退出（秒）
+PID_PIVOT_ANG   = 210.0 # 原地转最多转多少度（兜底）
+PID_PIVOT_MAX   = 1.2   # 原地转最长时间（秒，兜底）
 
 # ------- 虚线模式：自动降低增益（检测到缺口后自动进入，走完虚线自动退出）-------
 #  虚线是「一段有反馈、一段没反馈」的间歇控制，增益和阻尼要按缺口占空比重新配：
@@ -1108,6 +1120,14 @@ def wheel_dist():
 #    超过距离或时间 -> 交回老行为（沿最后方向满舵找线）
 _gap_on  = [0]        # 1 = 正在按缺口处理（直行等线）
 _gap_bad = [0]        # 1 = 这次丢线已判成真脱线（等重新见线才清）
+_wide_t = [-999.0]    # 最近一次见到宽图案（>=PID_WIDE_N 路同时压线）的时刻
+_wide_sign = [0]      # 宽图案偏向哪一侧（同误差符号）：拐角方向，0 = 未定
+_piv_dir = 0          # 拐角原地转方向（同误差符号），0 = 不在原地转
+_piv_t0 = [0.0]       # 开始原地转的时刻
+_piv_l0 = [None]      # 原地转开始时的左轮编码
+_piv_r0 = [None]      # 原地转开始时的右轮编码
+_piv_ang = [0.0]      # 原地转已转过的角度（rad，左转为正）
+_corner_t = [-999.0]  # 最近一次确认拐角方向的时刻（降速窗口）
 _gap_d0  = [0.0]      # 开始缺口时的 wheel_dist()
 _gap_t0  = [0.0]      # 开始缺口时的时刻
 _gap_soft = [0]       # 1 = 刚重新压到线，还在软修正窗口里
@@ -1173,6 +1193,15 @@ def head_damp(out, sgn):
     return out + sgn * d
 
 def gap_reset():
+    global _piv_dir
+    _wide_t[0] = -999.0
+    _wide_sign[0] = 0
+    _piv_dir = 0
+    _piv_t0[0] = 0.0
+    _piv_l0[0] = None
+    _piv_r0[0] = None
+    _piv_ang[0] = 0.0
+    _corner_t[0] = -999.0
     _gap_on[0] = 0
     _gap_bad[0] = 0
     _gap_soft[0] = 0
@@ -1522,6 +1551,7 @@ def xunxian_once(speed=None):
     #   4 光电 -> 差值法（chai_zhi_xun_xian_once）
     #   循迹卡 -> 重心法（下面这段）
     global _pid_integral, _pid_last_err, _pid_last_sign, _pid_was_lost, _pid_first
+    global _piv_dir, _wide_t
 
     if speed is None:
         speed = PID_BASE
@@ -1534,6 +1564,13 @@ def xunxian_once(speed=None):
     head_tick()
     apply_param()                # 按 E005 + E007 装载当前生效的 Kp / Ki / Kd
     quiet = junc_quiet_tick()    # 路口缓冲期内：不累积分、不算 D
+    if _piv_dir != 0 and _piv_l0[0] is not None and _head_k[0] is not None:
+        # 原地转已转过的角度：按左右轮编码差累计（左转为正）
+        _cl = motor.GetMotorCode(1)
+        _cr = motor.GetMotorCode(2)
+        _piv_ang[0] = _piv_ang[0] + (_cr - _piv_r0[0] - (_cl - _piv_l0[0])) * _head_k[0]
+        _piv_l0[0] = _cl
+        _piv_r0[0] = _cr
 
     # 本周期只判一次压线电平，后面 7 次 read_black / 路口判断都复用这个结果
     refresh_level()
@@ -1552,15 +1589,41 @@ def xunxian_once(speed=None):
 
     is_gap = False
     soft = False
+    # 宽图案（锐角弯）：多路同时压线 = 出线斜着扫过阵列
+    nfull = 0
+    for i in range(1, 8):
+        if read_black(i) >= 50:
+            nfull = nfull + 1
+    if time.time() - _wide_t[0] > PID_WIDE_T:
+        _wide_sign[0] = 0
+    if nfull >= PID_WIDE_N and not quiet:
+        _wide_t[0] = time.time()
+        if _wide_sign[0] == 0:
+            # 方向只在这串宽图案里第一次偏差够大时锁定：
+            #   前置探头扫过拐角时重心会从一侧甩到另一侧，不能跟着改方向
+            ec = sum_w / sum_v * 33.0
+            if ec > PID_CORNER_ERR:
+                _wide_sign[0] = 1
+            elif ec < -PID_CORNER_ERR:
+                _wide_sign[0] = -1
+            if _wide_sign[0] != 0 and math.fabs(ec) >= PID_CORNER_SP_ERR:
+                _corner_t[0] = time.time()
+    corner_loss = False
     if sum_v < PID_MIN_SUM or (sum_v < PID_GAP_SEE and (_gap_on[0] == 1 or _dash_until_d[0] > 0.0)):
         # 直角弯 / 横线（不在虚线模式时）：丢线时最外侧（第 1 / 第 7 路）还压着线
         #   （横线横跨阵列），或者丢线前误差已经很大（线是从阵列边缘滑出去的）->
         #   不是虚线缺口，按脱线满舵找线（不然会直行冲过弯角）
+        # 锐角弯：刚见过宽图案就整排丢线 -> 出线从阵列滑出去了，不是虚线缺口
+        #   （虚线丢线前线是窄的、居中的），按拐角脱线处理
         if _gap_on[0] == 0 and _dash_until_d[0] <= 0.0 and (
                 read_black(1) > 0 or read_black(7) > 0
-                or math.fabs(_pid_last_err) > PID_GAP_TURN_ERR):
+                or math.fabs(_pid_last_err) > PID_GAP_TURN_ERR
+                or time.time() - _wide_t[0] <= PID_WIDE_T):
             _gap_bad[0] = 1
             gap_mode = False
+            if (time.time() - _wide_t[0] <= PID_WIDE_T and (_wide_sign[0] != 0 or _pid_last_sign != 0)
+                    and math.fabs(_pid_last_err) <= PID_GAP_TURN_ERR):
+                corner_loss = True
         else:
             gap_mode = gap_wait()
     else:
@@ -1575,6 +1638,23 @@ def xunxian_once(speed=None):
         _pid_integral = 0.0
     elif sum_v < PID_MIN_SUM:
         # ---- 脱线：沿最后一次的方向给满舵去找线 ----
+        if corner_loss or _piv_dir != 0:
+            # 锐角弯拐角脱线：原地转找线，方向 = 拐角方向（宽图案偏向一侧）
+            if _piv_dir == 0:
+                _piv_dir = _wide_sign[0] if _wide_sign[0] != 0 else _pid_last_sign
+                _piv_t0[0] = time.time()
+                _piv_l0[0] = motor.GetMotorCode(1)
+                _piv_r0[0] = motor.GetMotorCode(2)
+                _piv_ang[0] = 0.0
+            if _piv_dir != 0:
+                sg = 1.0 if _piv_dir > 0 else -1.0
+                speed_control(dead_zone(sg * PID_PIVOT_SP), dead_zone(-sg * PID_PIVOT_SP))
+                _pid_integral = 0.0
+                _pid_last_err = 0.0
+                _pid_was_lost = True
+                _pid_soft_prev[0] = 1
+                _pid_first = False
+                return 0.0
         if _pid_last_sign > 0:
             error = 100.0
         elif _pid_last_sign < 0:
@@ -1587,6 +1667,27 @@ def xunxian_once(speed=None):
         # ---- 压线：加权平均求连续偏差 ----
         error = sum_w / sum_v * 33.0
         now_lost = False
+        if _piv_dir != 0:
+            # 原地转时看到线：线回到阵列中间才交回 PID（或转够角度/超时兜底）
+            done = False
+            if _piv_ang[0] >= PID_PIVOT_ANG * math.pi / 180.0 or time.time() - _piv_t0[0] > PID_PIVOT_MAX:
+                done = True
+            elif (time.time() - _piv_t0[0] >= PID_PIVOT_MIN and math.fabs(error) <= PID_PIVOT_CTR
+                    and sum_v >= PID_GAP_SEE):
+                done = True
+            if done:
+                _piv_dir = 0
+                _wide_sign[0] = 0
+                _wide_t[0] = -999.0
+            else:
+                sg = 1.0 if _piv_dir > 0 else -1.0
+                speed_control(dead_zone(sg * PID_PIVOT_SP), dead_zone(-sg * PID_PIVOT_SP))
+                _pid_integral = 0.0
+                _pid_last_err = error
+                _pid_was_lost = True
+                _pid_soft_prev[0] = 1
+                _pid_first = False
+                return error
         # 刚重新压线的一小段：误差限幅（虚线边缘歪着压上来时误差会突然很大）
         soft = gap_soft_on()
         if soft:
@@ -1634,6 +1735,8 @@ def xunxian_once(speed=None):
     else:
         derr = error - _pid_last_err
     speed = slow_speed(speed, error, derr)
+    if PID_CORNER_SP > 0 and time.time() - _corner_t[0] <= PID_CORNER_T and speed > PID_CORNER_SP:
+        speed = float(PID_CORNER_SP)
     out = gain_speed(out, speed)          # 速度自适应（PID_GAIN_SP = 0 时不变）
     out = head_damp(out, 1.0)
     out = max(-PID_MAX_OUT, min(PID_MAX_OUT, out))

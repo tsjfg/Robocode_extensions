@@ -206,6 +206,9 @@ def _ui_svo_rel(p):
 #   角度 = 两轮走过的弧长差 / 轮距，而弧长 = 编码值 / 每圈编码 × 轮周长
 #   化简后：角度(度) = (左轮 - 右轮) × 轮径 × 180 / (每圈编码 × 轮距)
 #   正数 = 右转（顺时针），和「转角度」积木同号
+#   ★ E016/E017 的合法范围必须和 PID巡线 的 wheel_base()/wheel_d() 完全一致：
+#     以前 E016 允许 5~50cm、E017 允许 3~20cm，控制器里一个脏值（比如 E016=50
+#     被当成 5cm）会让角度直接放大 2.4 倍（转 90° 显示 220°）。
 _UI_WHEEL_D_TAB = [6.5, 7.0]   # 只作兜底：E017 / E004 都读不到时才用（下标 0 小 / 1 大）
 _UI_WHEEL_D = 6.5      # 轮径 cm，E017 和 E004 都没填时用这个
 _UI_WHEEL_B = 12.0     # 轮距 cm，E016 没写时用这个
@@ -221,7 +224,7 @@ def _ui_geo():
     d = _UI_WHEEL_D
     b = _UI_WHEEL_B
     v = rcu.GetData(17)         # E017：轮径 × 10
-    if 30 <= v <= 200:          # 3.0 ~ 20.0 cm 才算合理，防脏数据
+    if 40 <= v <= 120:          # 4.0 ~ 12.0 cm 才算合理（常见轮 Φ50~Φ120），防脏数据
         d = v / 10.0
     else:
         t = rcu.GetData(4)      # E004：轮胎类型（E017 没填时的兜底）
@@ -230,7 +233,7 @@ def _ui_geo():
         elif t == 1:
             d = _UI_WHEEL_D_TAB[0]
     v = rcu.GetData(16)         # E016：轮距 × 10
-    if 50 <= v <= 500:          # 5.0 ~ 50.0 cm 才算合理，防脏数据
+    if 80 <= v <= 300:          # 8.0 ~ 30.0 cm 才算合理，防脏数据
         b = v / 10.0
     if d <= 0.1:
         d = _UI_WHEEL_D
@@ -351,6 +354,7 @@ _DRV_CZ_S     = [1.0, 1.0, 1.0, 1.0]       # 每路黑白差（带符号）
 _DRV_LAST     = 0.0      # 上一拍误差（脱线时用它决定往哪边找线）
 _DRV_FIRST    = 1        # 首拍不叠加 D，否则误差从 0 跳变会把车拽一下
 _DRV_LOST     = 0        # 本拍是否脱线
+_DRV_GAP      = 0        # 本拍按「虚线缺口」直行等线（和 PID巡线 gap_mode 同义）
 _DRV_LOST_TH  = 0.6      # 归一化脱线门槛（同 PID巡线 的 PID_CZ_LOST）
 _DRV_LOST_N   = 3        # 连续这么多拍才算真脱线（单拍光值抖动不算）
 _DRV_LOST_CNT = 0        # 连续脱线计数
@@ -402,26 +406,54 @@ def _drv_take_pid():
     return 1
 
 
+def _drv_trace_state():
+    # 读 7 路模拟值判断循迹卡在不在：
+    #   1 = 卡在读（有数据）
+    #   2 = 没插卡（I2C 无应答，7 路全读回 0xFF = 255）
+    #   0 = 未知（全 0 / 超量程 / 读失败）
+    try:
+        s = 0
+        all255 = 1
+        for i in range(1, 8):
+            # ★ 模拟值寄存器 = 20+通道（官方块 GetTraceV2I2C 就是 20+通道）
+            v = trace.GetTraceV2I2C(_DRV_PORT, 20 + i)
+            if v < 0 or v > 4095:
+                return 0
+            if v != 255:
+                all255 = 0
+            s = s + v
+        if all255 == 1:
+            return 2
+        if s == 0:
+            return 0
+        return 1
+    except:
+        return 0
+
+
 def _drv_detect():
     # 阵列类型：E007 = 7 循迹卡 / 4 = 4 光电
-    # E007 没记录时看循迹卡能不能读到 12 位模拟值，省得先去设置程序里选一遍
+    # E007 没记录（0）时用实测数据兜底
     global _DRV_MODE
     if _DRV_MODE != 0:
         return _DRV_MODE
     e7 = rcu.GetData(7)
     if e7 == 7:
-        _DRV_MODE = 7
-        return 7
-    if e7 == 4:
-        _DRV_MODE = 4
-        return 4
-    _DRV_MODE = 4
-    for i in range(1, 8):
-        # ★ 循迹卡的模拟值寄存器是 20+通道（官方块 GetTraceV2I2C 就是 20+通道），
-        #   直接传 1~7 是无效寄存器，读回来全是 0 —— 会误判成 4 光电
-        if trace.GetTraceV2I2C(_DRV_PORT, 20 + i) > 0:
+        # E007 写了循迹卡：只有 I2C 明确全读回 0xFF（没插卡）才改按 4 光电。
+        #   全 0 / 暂时读失败不动摇 E007 —— 否则卡刚上电还没出数就会被错判成 4 光电
+        if _drv_trace_state() == 2:
+            _DRV_MODE = 4
+        else:
             _DRV_MODE = 7
-            break
+        return _DRV_MODE
+    if e7 == 4:
+        # E007 明确写了 4 光电：照它走（用户自己选的，不拿 I2C 读数去推翻）
+        _DRV_MODE = 4
+        return _DRV_MODE
+    if _drv_trace_state() == 1:
+        _DRV_MODE = 7
+    else:
+        _DRV_MODE = 4
     return _DRV_MODE
 
 
@@ -432,9 +464,21 @@ def _drv_prep():
     # 循迹卡用不到这些，直接返回：省 4 次 E 区读 + 4 次阈值读
     if _drv_detect() == 7:
         return
+    # ★ 先把探头灯打开：固件 GetLightSensor 只在 Flag_ADS==0 时初始化一次，
+    #   如果之前有程序把灯关了（SetLightSensorLed(p,0)），再读就是环境光常量，
+    #   数值永远不变。这里显式开一次，保证读到的是线反射光。
+    for i in range(1, 5):
+        try:
+            sensor.SetLightSensorLed(i, 1)
+        except:
+            pass
     for i in range(1, 5):
         span = rcu.GetData(10 + i)              # E011~E014
-        mid = sensor.GetLightSensorThreshold(i)
+        mid = 0
+        try:
+            mid = sensor.GetLightSensorThreshold(i)
+        except:
+            mid = 0
         if span <= 100 or span > 4000 or mid <= 0 or mid > 4095:
             _DRV_CZ_V[i - 1] = -1.0             # 这一路没有可用数据
             continue
@@ -450,13 +494,23 @@ def _drv_prep():
 def _drv_on(i):
     # 这一路是否压线（二值）：优先用控制器里的逐路阈值
     #   阈值没写过才退回官方数字量（它也是按逐路阈值判的）
-    mid = sensor.GetLightSensorThreshold(i)
+    mid = 0
+    try:
+        mid = sensor.GetLightSensorThreshold(i)
+    except:
+        mid = 0
     if mid <= 0 or mid > 4095:
-        d = sensor.GetLightSensorData(i)
+        try:
+            d = sensor.GetLightSensorData(i)
+        except:
+            return False
         if _DRV_WHITE == 1:
             return d == 1
         return d == 0
-    v = sensor.GetLightSensor(i)
+    try:
+        v = sensor.GetLightSensor(i)
+    except:
+        return False
     if _DRV_WHITE == 1:
         return v >= mid
     return v < mid
@@ -466,7 +520,11 @@ def _drv_norm(i):
     # 归一化：压线 ≈ 0，离线上 ≈ 1（黑白线通用）
     if _DRV_CZ_V[i - 1] < 0.0:
         return None
-    n = (sensor.GetLightSensor(i) - _DRV_CZ_V[i - 1]) / _DRV_CZ_S[i - 1]
+    try:
+        raw = sensor.GetLightSensor(i)
+    except:
+        return None
+    n = (raw - _DRV_CZ_V[i - 1]) / _DRV_CZ_S[i - 1]
     # 限幅：混用不同款光电时真实黑白差可能远大于示教值，
     # 归一化冲到 10 以上会让误差恒定巨大 -> 满舵 -> 车一直转圈
     if n < -0.5:
@@ -499,7 +557,11 @@ def _drv_near_bg(i):
     if -50.0 < span < 50.0:
         return True
     bg_v = _DRV_CZ_V[i - 1] + span
-    return (sensor.GetLightSensor(i) - bg_v) / span > -0.15
+    try:
+        raw = sensor.GetLightSensor(i)
+    except:
+        return True
+    return (raw - bg_v) / span > -0.15
 
 
 def _drv_lost_cz():
@@ -558,12 +620,34 @@ def _drv_err_cz():
     return 0.0
 
 
+def _drv_gap_try(sv, edge_on):
+    # 读不到线时问一下 PID巡线 的虚线缺口容错（gap_wait）：
+    #   缺口内（不超过 PID_GAP_MM）-> 返回 True：直行等线，不按脱线满舵。
+    #   条件、阈值和 PID巡线 xunxian_once 里那段完全一致：
+    #     - 黑度总和 < PID_MIN_SUM(30) 才考虑；
+    #     - 或者 < PID_GAP_SEE(150) 且已经在缺口里；
+    #     - 丢线前误差已经很大（> PID_GAP_TURN_ERR）或最外侧还压着线 -> 是弯道/横线，不是缺口。
+    #   没装 PID巡线 / 老版本没有 gap_wait -> 一律 False（按脱线处理）。
+    if _DRV_PID_OK != 1:
+        return False
+    try:
+        if sv < 30.0 or (sv < PID_GAP_SEE and (_gap_on[0] == 1 or _dash_until_d[0] > 0.0)):
+            if _gap_on[0] == 0 and _dash_until_d[0] <= 0.0 and (
+                    edge_on or math.fabs(_DRV_LAST) > PID_GAP_TURN_ERR):
+                _gap_bad[0] = 1
+                return False
+            return gap_wait()
+    except:
+        pass
+    return False
+
+
 def _drv_err_trace():
     # 循迹卡：7 路重心法，权重 -3 ~ +3（通道 1 在左）
     #   ★ 这里返回的是「原始」符号（线在左 -> 负），外层 _drv_err() 会取反。
     #     PID巡线 里符号是在输出端抵消的（左轮 = speed + out），
     #     这里统一在误差端处理，两边等价但读起来不容易搞错。
-    global _DRV_LOST
+    global _DRV_LOST, _DRV_GAP
     lo = 4095
     hi = 0
     raw = _DRV_RAW
@@ -590,10 +674,17 @@ def _drv_err_trace():
                 refresh_level()          # 按整排多数派定「压线电平」
                 sv2 = 0.0
                 sw2 = 0.0
+                edge_on = False
                 for i in range(1, 8):
                     if on_line(i):
                         sv2 = sv2 + 100.0
                         sw2 = sw2 + 100.0 * (i - 4)
+                        if i == 1 or i == 7:
+                            edge_on = True
+                if _drv_gap_try(sv2, edge_on):
+                    _DRV_LOST = 0
+                    _DRV_GAP = 1
+                    return 0.0
                 if sv2 >= 30.0:
                     _DRV_LOST = 0
                     return sw2 / sv2 * 33.0
@@ -603,6 +694,7 @@ def _drv_err_trace():
         return -_drv_lost_dir() * 100.0
     sv = 0.0
     sw = 0.0
+    edge_on = False
     for i in range(1, 8):
         if _DRV_WHITE == 1:
             n = (raw[i] - lo) * 100.0 / span
@@ -614,8 +706,14 @@ def _drv_err_trace():
             n = 100.0
         if n < _DRV_ON:
             n = 0.0
+        elif i == 1 or i == 7:
+            edge_on = True
         sv = sv + n
         sw = sw + n * (i - 4)
+    if _drv_gap_try(sv, edge_on):
+        _DRV_LOST = 0
+        _DRV_GAP = 1
+        return 0.0
     if sv < 30.0:
         _DRV_LOST = 1
         return -_drv_lost_dir() * 100.0
@@ -658,10 +756,11 @@ def _drv_cfg(line):
 def _drv_reset():
     # 开始巡线前清一次：上一段的积分、D 项、脱线计数都不能带进来
     global _DRV_LAST, _DRV_FIRST, _DRV_LOST, _DRV_INT
-    global _DRV_LOST_CNT, _DRV_WAS_LOST, _DRV_SIGN
+    global _DRV_LOST_CNT, _DRV_WAS_LOST, _DRV_SIGN, _DRV_GAP
     _DRV_LAST = 0.0
     _DRV_FIRST = 1
     _DRV_LOST = 0
+    _DRV_GAP = 0
     _DRV_INT = 0.0
     _DRV_LOST_CNT = 0
     _DRV_WAS_LOST = 0
@@ -682,9 +781,11 @@ def _drv_step(spd):
     #   结构和 PID巡线 的 xunxian_once 一致：同号才累加积分、反号清零、
     #   首拍和脱线时跳过 D 项、脱线时满舵朝最后一次误差方向找线。
     #   这样同一组 Kp/Ki/Kd 在两边的表现才一样，测到的编码值才有参考价值。
-    global _DRV_LAST, _DRV_FIRST, _DRV_INT, _DRV_WAS_LOST, _DRV_SIGN
+    global _DRV_LAST, _DRV_FIRST, _DRV_INT, _DRV_WAS_LOST, _DRV_SIGN, _DRV_GAP
     e = _drv_err()
     lost = _DRV_LOST
+    gap = _DRV_GAP
+    _DRV_GAP = 0
     d = 0.0
     de = 0.0
 
@@ -704,7 +805,7 @@ def _drv_step(spd):
 
         # 刚找回线的这一拍也跳过 D：误差从 ±100 跳回正常值，
         # 这个跳变不是真实的偏差变化率，叠进去车会抖一下
-        if _DRV_FIRST == 1 or _DRV_WAS_LOST == 1:
+        if _DRV_FIRST == 1 or _DRV_WAS_LOST == 1 or gap == 1:
             d = 0.0
             de = 0.0
         else:
@@ -742,15 +843,16 @@ def _drv_step(spd):
         # 没装 PID巡线：退回自带的 clamp，照常能跑
         motor.SetMotor(1, _drv_clamp(sp - out))
         motor.SetMotor(2, _drv_clamp(sp + out))
-    if lost == 1:
-        # 脱线这一拍不记误差：找回线时 e*0 不 > 0，积分从 0 重新开始
-        #   （和 PID巡线 一致 —— 它脱线期间 _cz_last_err 也是 0）
+    if lost == 1 or gap == 1:
+        # 脱线 / 虚线缺口这一拍不记误差：找回线时 e*0 不 > 0，积分从 0 重新开始
+        #   （和 PID巡线 一致 —— 它脱线/缺口期间 _pid_last_err 也是 0）
         #   方向不用它记，_DRV_SIGN 已经单独存了
         _DRV_LAST = 0.0
+        _DRV_WAS_LOST = 1
     else:
         _DRV_LAST = e
+        _DRV_WAS_LOST = 0
     _DRV_FIRST = 0
-    _DRV_WAS_LOST = lost
     return e
 
 
@@ -1131,14 +1233,26 @@ def _ar_play(sh):
     return 1
 
 
+def _ar_fit(s, px):
+    # 右侧补空格到至少 px 像素宽（ASCII 8px / 中文 16px，按 _ui_w 算）
+    #   ★ 不能用 _ui_pad(s, n)：那是按「字符个数」补的，中文一个字占 16px，
+    #     补到 30 个字符在 240 宽的屏上会写到 312px 越界，旧字也擦不干净。
+    s = str(s)
+    while _ui_w(s) < px:
+        s = s + " "
+    return s
+
+
 def _ar_list(sh):
     # 汇总页：清屏 -> 标题 -> 按顺序逐条列出
     #   点某一条 = 选中（整行变红），再点同一条 = 删除它
     #   底部「返回记录」回记录界面（左键也行，还能接着记，不清空）
-    #   超过一屏时底部变成「上页 / 下页 / 返回」三个按钮
+    #   超过一屏时底部变成「上页 / 下页 / 回放 / 返回」四个按钮
     #
-    #   ★ 删除为什么要「点两次」：这块屏小、手指粗，一下删掉就找不回来了，
-    #     只能重跑那段动作。点第一次只是选中，点空白处能取消。
+    #   ★ 只在进页面 / 翻页 / 删除 / 回放结束时整屏重画：
+    #     以前 while 里每帧 _ui_head()（SetLCDClear 全清屏）再重画所有字，
+    #     10 帧/秒整屏闪，字还没画完下一轮又清了，看起来一直在闪、点不动。
+    #     现在选中/取消只擦列表区重画列表，底栏提示原地覆盖。
     global _AR_PAGE, _AR_SEL, _AR_LAST
     sw = _UI_SW
     # 列表区 / 按钮区：E6 一屏 9 条，M6 一屏 5 条（M6 屏矮，还得留按钮）
@@ -1159,18 +1273,53 @@ def _ar_list(sh):
     BW2 = (BW - 6) // 2
     BW4 = (BW - 18) // 4
 
-    while True:
+    def _lst_pages():
         n = len(_AR_KIND)
-        pages = (n + per - 1) // per
-        if pages < 1:
-            pages = 1
+        p = (n + per - 1) // per
+        if p < 1:
+            p = 1
+        return n, p
+
+    def _lst_foot(tip):
+        # 底栏那行字原地擦掉重写（写空格才算擦，这块屏不会自动清旧字）
+        rcu.SetDisplayStringXY(8, sh - 22, _ar_fit(tip, sw - 16), _UI_C_DIM, 0x0000, 0)
+
+    def _lst_clear():
+        # 擦列表区：每行写 30 个空格（240px 宽）
+        k = 0
+        while k < per:
+            rcu.SetDisplayStringXY(8, LY + k * DY, _ar_fit("", sw - 16), _UI_C_TXT, 0x0000, 0)
+            k = k + 1
+
+    def _lst_rows():
+        n, pages = _lst_pages()
+        _lst_clear()
+        if n == 0:
+            rcu.SetDisplayStringXY(12, LY, "还没有记录", _UI_C_DIM, 0x0000, 0)
+        y = LY
+        i = _AR_PAGE * per
+        while i < n and i < (_AR_PAGE + 1) * per:
+            if i == _AR_SEL:
+                c = _UI_C_BAD
+            else:
+                c = _UI_C_TXT
+            rcu.SetDisplayStringXY(12, y, _ar_fit(str(i + 1) + " " + _ar_line(i), sw - 24), c, 0x0000, 0)
+            y = y + DY
+            i = i + 1
+        if _AR_SEL >= 0:
+            _lst_foot("再点一次删除 · 点空白取消")
+        else:
+            _lst_foot("点条目选中 · 左键返回")
+
+    def _lst_all():
+        global _AR_PAGE, _AR_SEL
+        n, pages = _lst_pages()
         if _AR_PAGE >= pages:
             _AR_PAGE = pages - 1
         if _AR_PAGE < 0:
             _AR_PAGE = 0
         if _AR_SEL >= n:
             _AR_SEL = -1
-
         _ui_head("动作记录 共 " + str(n) + " 步")
         # 页码放标题栏右侧（底栏要留给「点条目选中 / 再点删除」的提示）
         if pages > 1:
@@ -1180,15 +1329,13 @@ def _ar_list(sh):
         y = LY
         i = _AR_PAGE * per
         while i < n and i < (_AR_PAGE + 1) * per:
-            # 选中的那条整行变红 = 再点一次就删
             if i == _AR_SEL:
                 c = _UI_C_BAD
             else:
                 c = _UI_C_TXT
-            rcu.SetDisplayStringXY(12, y, str(i + 1) + " " + _ar_line(i), c, 0x0000, 0)
+            rcu.SetDisplayStringXY(12, y, _ar_fit(str(i + 1) + " " + _ar_line(i), sw - 24), c, 0x0000, 0)
             y = y + DY
             i = i + 1
-
         if pages > 1:
             _ui_btn(12, BY, BW4, BH, 0x18C3)
             _ui_ctext(12, BY + (BH - 16) // 2, BW4, "上页", _UI_C_TXT)
@@ -1199,7 +1346,6 @@ def _ar_list(sh):
             _ui_btn(12 + 3 * (BW4 + 6), BY, BW4, BH, 0x18C3)
             _ui_ctext(12 + 3 * (BW4 + 6), BY + (BH - 16) // 2, BW4, "返回", _UI_C_TXT)
         else:
-            # 一条都没有时「回放全部」画成不可用（按了也没东西可放）
             if n == 0:
                 _ui_btn(12, BY, BW2, BH, 0x2104)
                 _ui_ctext(12, BY + (BH - 16) // 2, BW2, "回放全部", _UI_C_DIM)
@@ -1208,12 +1354,14 @@ def _ar_list(sh):
                 _ui_ctext(12, BY + (BH - 16) // 2, BW2, "回放全部", _UI_C_TXT)
             _ui_btn(12 + BW2 + 6, BY, BW2, BH, 0x18C3)
             _ui_ctext(12 + BW2 + 6, BY + (BH - 16) // 2, BW2, "返回记录", _UI_C_TXT)
-
         if _AR_SEL >= 0:
-            _ui_foot("再点一次删除 · 点空白取消", sh)
+            _lst_foot("再点一次删除 · 点空白取消")
         else:
-            _ui_foot("点条目选中 · 左键返回", sh)
+            _lst_foot("点条目选中 · 左键返回")
 
+    _lst_all()
+    while True:
+        n, pages = _lst_pages()
         if rcu.GetLeftButton():
             # 等抬手再返回：否则回到记录页时手指还没松，
             # 记录页顶部的「左键跳过」会立刻把这一步跳掉
@@ -1227,7 +1375,7 @@ def _ar_list(sh):
             tx = rcu.GetTouchScreenX()
             ty = rcu.GetTouchScreenY()
             m = 0
-            while rcu.GetTouchScreen() and m < 40:
+            while rcu.GetTouchScreen() and m < 20:
                 rcu.SetWaitForTime(0.05)
                 m = m + 1
             if BY <= ty and ty <= BY + BH:
@@ -1238,15 +1386,18 @@ def _ar_list(sh):
                         if _AR_PAGE < 0:
                             _AR_PAGE = pages - 1
                         _AR_SEL = -1
+                        _lst_all()
                     elif tx < 12 + 2 * (BW4 + 6):
                         _AR_PAGE = _AR_PAGE + 1
                         if _AR_PAGE >= pages:
                             _AR_PAGE = 0
                         _AR_SEL = -1
+                        _lst_all()
                     elif tx < 12 + 3 * (BW4 + 6):
                         # 回放：从第一条到最后一条依次执行
                         _AR_SEL = -1
                         _ar_play(sh)
+                        _lst_all()
                     else:
                         _AR_SEL = -1
                         return
@@ -1255,11 +1406,12 @@ def _ar_list(sh):
                         _AR_SEL = -1
                         if len(_AR_KIND) == 0:
                             # 按钮是暗的，但手指还是可能点到：给个明确提示
-                            rcu.SetLCDRectangle2(0, sh - 30, sw - 2, 30, 1, 0x0000)
-                            rcu.SetDisplayStringXY(8, sh - 22, "还没有记录可回放", _UI_C_BAD, 0x0000, 0)
+                            rcu.SetDisplayStringXY(8, sh - 22, _ar_fit("还没有记录可回放", sw - 16), _UI_C_BAD, 0x0000, 0)
                             rcu.SetWaitForTime(1.0)
+                            _lst_foot("点条目选中 · 左键返回")
                         else:
                             _ar_play(sh)
+                            _lst_all()
                     else:
                         _AR_SEL = -1
                         return
@@ -1278,17 +1430,20 @@ def _ar_list(sh):
                             _AR_LAST = -1
                         else:
                             _AR_LAST = _AR_KIND[len(_AR_KIND) - 1]
-                        # 临时提示：底栏整块盖掉再写，否则会和提示叠字
-                        rcu.SetLCDRectangle2(0, sh - 30, sw - 2, 30, 1, 0x0000)
-                        rcu.SetDisplayStringXY(8, sh - 22, "已删 第 " + str(i + 1) + " 条", _UI_C_BAD, 0x0000, 0)
+                        _lst_all()
+                        rcu.SetDisplayStringXY(8, sh - 22, _ar_fit("已删 第 " + str(i + 1) + " 条", sw - 16), _UI_C_BAD, 0x0000, 0)
                         rcu.SetWaitForTime(0.6)
+                        _lst_rows()
                     else:
                         _AR_SEL = i
+                        _lst_rows()
                 else:
                     _AR_SEL = -1
+                    _lst_rows()
             else:
                 _AR_SEL = -1
-        rcu.SetWaitForTime(0.1)
+                _lst_rows()
+        rcu.SetWaitForTime(0.05)
 
 
 def record_actions(port, sh, panel=0):
@@ -1357,26 +1512,20 @@ def record_actions(port, sh, panel=0):
             return _UI_C_TXT, _UI_C_HI, _UI_C_TITLE
         return _UI_C_DIM, _UI_C_DIM, _AR_DIM
 
-    def _ar_say(s, c):
-        # 状态提示临时占用底栏：先把底栏那行提示字拿黑底盖掉，
-        # 否则会和「点行记录 · 左键跳过」叠成一团（渲染时看出来的）
-        rcu.SetLCDRectangle2(0, sh - 30, sw - 2, 30, 1, 0x0000)
-        rcu.SetDisplayStringXY(8, sh - 22, s, c, 0x0000, 0)
+    def _ar_foot(tip):
+        # 底栏那行字原地擦掉重写（写空格才算擦，这块屏不会自动清旧字）
+        rcu.SetDisplayStringXY(8, sh - 22, _ar_fit(tip, sw - 16), _UI_C_DIM, 0x0000, 0)
 
-    while True:
-        # 左键 = 跳过这一步：不记录，直接让程序往下跑
-        #   ★ 必须有一条「什么都不记就出去」的路。面板里尤其需要 ——
-        #     这一步做歪了不想记，总不能逼着记一条错的才能继续。
-        #   ★ 先等抬手：从汇总页按左键返回时手指还没松，不等待会被当成跳过
-        if rcu.GetLeftButton():
-            m = 0
-            while rcu.GetLeftButton() and m < 20:
-                rcu.SetWaitForTime(0.05)
-                m = m + 1
-            return 1
-        # ---- 每帧重画（_ui_head 会清屏，标题/分隔线/按钮要一起画） ----
+    def _ar_say(s, c):
+        # 状态提示临时占用底栏：按像素补空格写满整行，把旧提示盖掉
+        rcu.SetDisplayStringXY(8, sh - 22, _ar_fit(s, sw - 16), c, 0x0000, 0)
+
+    def _ar_static():
+        # 整屏画一次：标题 / 竖条 / 标签 / 按钮 / 底栏
+        # ★ 以前 while 里每帧 _ui_head() 全清屏重画（10 帧/秒闪屏，字没画完又清掉），
+        #   现在只在进界面 / 从汇总页回来时画一次，之后原地刷新数值。
         _ui_head("动作记录")
-        rcu.SetDisplayStringXY(sw - 88, 6, "已记 " + str(len(_AR_KIND)) + " 步", _UI_C_HI, 0x0000, 0)
+        rcu.SetDisplayStringXY(sw - 96, 6, _ar_fit("已记 " + str(len(_AR_KIND)) + " 步", 88), _UI_C_HI, 0x0000, 0)
         # 五行左边的竖条：提示「这行能点」，高度和文字一样（16px）才不歪
         i = 0
         while i < 5:
@@ -1385,23 +1534,14 @@ def record_actions(port, sh, panel=0):
             i = i + 1
         c = _ar_c(0)
         rcu.SetDisplayStringXY(12, Y1, "编码", c[0], 0x0000, 0)
-        rcu.SetDisplayStringXY(XV, Y1, _ui_i(_ar_enc(), 6), c[1], 0x0000, 0)
         c = _ar_c(1)
         rcu.SetDisplayStringXY(12, Y2, "双轮转角", c[0], 0x0000, 0)
-        rcu.SetDisplayStringXY(XV, Y2, _ui_s1(_ar_body_deg()) + "°", c[1], 0x0000, 0)
         c = _ar_c(2)
         rcu.SetDisplayStringXY(12, Y3, "左轮转角", c[0], 0x0000, 0)
-        rcu.SetDisplayStringXY(XV, Y3, _ui_s1(_ar_deg_left()) + "°", c[1], 0x0000, 0)
         c = _ar_c(3)
         rcu.SetDisplayStringXY(12, Y4, "右轮转角", c[0], 0x0000, 0)
-        rcu.SetDisplayStringXY(XV, Y4, _ui_s1(_ar_deg_right()) + "°", c[1], 0x0000, 0)
         c = _ar_c(4)
         rcu.SetDisplayStringXY(12, Y5, "舵机", c[0], 0x0000, 0)
-        _ar_s = _ar_svo()
-        if _ar_s > -900.0:
-            rcu.SetDisplayStringXY(XV, Y5, _ui_i(_ar_s, 4) + "°", c[1], 0x0000, 0)
-        else:
-            rcu.SetDisplayStringXY(XV, Y5, "  --", _UI_C_DIM, 0x0000, 0)
         _ui_rule(Y_LINE)
         # 一条都没记过时按钮画成「不可用」外观（暗底灰字）：
         # 没有上一步可替换，按下去也只会提示「先点一行」
@@ -1414,14 +1554,41 @@ def record_actions(port, sh, panel=0):
         _ui_btn(B2X, B2Y, B2W, B2H, 0x18C3)
         _ui_ctext(B2X, B2Y + (B2H - 16) // 2, B2W, "完成 · 看汇总", _UI_C_TXT)
         # 底栏只放得下 160px 左右（240 宽的屏），「重试」靠按钮文字自己说明
-        _ui_foot("点行记录 · 左键跳过", sh)
+        _ar_foot("点行记录 · 左键跳过")
 
+    def _ar_refresh():
+        # 只刷新右侧数值列（固定 9 个字符宽，位数变少也不会留旧数字）
+        c = _ar_c(0)
+        rcu.SetDisplayStringXY(XV, Y1, _ui_pad(_ui_i(_ar_enc(), 6), 9), c[1], 0x0000, 0)
+        c = _ar_c(1)
+        rcu.SetDisplayStringXY(XV, Y2, _ui_pad(_ui_s1(_ar_body_deg()) + "°", 9), c[1], 0x0000, 0)
+        c = _ar_c(2)
+        rcu.SetDisplayStringXY(XV, Y3, _ui_pad(_ui_s1(_ar_deg_left()) + "°", 9), c[1], 0x0000, 0)
+        c = _ar_c(3)
+        rcu.SetDisplayStringXY(XV, Y4, _ui_pad(_ui_s1(_ar_deg_right()) + "°", 9), c[1], 0x0000, 0)
+        c = _ar_c(4)
+        _ar_s = _ar_svo()
+        if _ar_s > -900.0:
+            rcu.SetDisplayStringXY(XV, Y5, _ui_pad(_ui_i(_ar_s, 4) + "°", 9), c[1], 0x0000, 0)
+        else:
+            rcu.SetDisplayStringXY(XV, Y5, _ui_pad("  --", 9), _UI_C_DIM, 0x0000, 0)
+
+    _ar_static()
+    while True:
+        # 左键 = 跳过这一步：不记录，直接让程序往下跑
+        #   ★ 先等抬手：从汇总页按左键返回时手指还没松，不等待会被当成跳过
+        if rcu.GetLeftButton():
+            m = 0
+            while rcu.GetLeftButton() and m < 20:
+                rcu.SetWaitForTime(0.05)
+                m = m + 1
+            return 1
         if rcu.GetTouchScreen():
             tx = rcu.GetTouchScreenX()
             ty = rcu.GetTouchScreenY()
             # 等抬手：按住不放会被连续判成好几次
             n = 0
-            while rcu.GetTouchScreen() and n < 40:
+            while rcu.GetTouchScreen() and n < 20:
                 rcu.SetWaitForTime(0.05)
                 n = n + 1
             # 1) 先看落在哪一行（行高 DY，上下各让 2px，防相邻行误触）
@@ -1440,15 +1607,14 @@ def record_actions(port, sh, panel=0):
                     return 1
                 _ar_say("舵机读不到（模拟舵机不支持）", _UI_C_BAD)
                 rcu.SetWaitForTime(1.2)
+                _ar_foot("点行记录 · 左键跳过")
             elif B1X <= tx and tx <= B1X + B1W and B1Y <= ty and ty <= B1Y + B1H:
                 # 「重试并替换」：用上一条的类型重采一次、替换最后一条。
-                # 动作做歪了重跑一遍再点它，汇总页里那条就换成新值，
-                # 不会多出一条错的。
                 n0 = len(_AR_KIND)
                 if n0 == 0:
-                    # 还没有上一步可换：不记，直接告诉用户该怎么做
                     _ar_say("还没有记录 · 先点上面一行", _UI_C_BAD)
                     rcu.SetWaitForTime(1.2)
+                    _ar_foot("点行记录 · 左键跳过")
                 else:
                     r = _ar_take(0, 1)
                     if r == 1:
@@ -1457,6 +1623,7 @@ def record_actions(port, sh, panel=0):
                         return 1
                     _ar_say("舵机读不到（模拟舵机不支持）", _UI_C_BAD)
                     rcu.SetWaitForTime(1.2)
+                    _ar_foot("点行记录 · 左键跳过")
             elif B2X <= tx and tx <= B2X + B2W and B2Y <= ty and ty <= B2Y + B2H:
                 # 「完成」：进汇总
                 _ar_list(sh)
@@ -1464,7 +1631,9 @@ def record_actions(port, sh, panel=0):
                 if _AR_PANEL == 1:
                     # 面板里：看完汇总就回面板，接着跑这一格后面的积木
                     return 1
-        rcu.SetWaitForTime(0.1)
+                _ar_static()
+        _ar_refresh()
+        rcu.SetWaitForTime(0.05)
     return 1
 `;
 
@@ -1549,11 +1718,50 @@ def _site_done_tip(group):
     return "已记住 两组都学完"
 
 
+def _site_trace_state():
+    # 读 7 路模拟值判断循迹卡在不在：
+    #   1 = 卡在读（有数据）
+    #   2 = 没插卡（I2C 无应答，7 路全读回 0xFF = 255）
+    #   0 = 未知（全 0 / 超量程 / 读失败）
+    try:
+        s = 0
+        all255 = 1
+        for i in range(1, 8):
+            v = trace.GetTraceV2I2C(_SITE_TRACE_PORT, 20 + i)
+            if v < 0 or v > 4095:
+                return 0
+            if v != 255:
+                all255 = 0
+            s = s + v
+        if all255 == 1:
+            return 2
+        if s == 0:
+            return 0
+        return 1
+    except:
+        return 0
+
+
 def _site_mode(mode):
-    # mode: 0 = 自动（读 E007），4 = 强制 4 光电，7 = 强制循迹卡
-    if mode == 0:
-        mode = rcu.GetData(7)
+    # mode: 0 = 自动（读 E007 + 实测兜底），4 = 强制 4 光电，7 = 强制循迹卡
+    if mode == 4:
+        return 4
     if mode == 7:
+        return 7
+    m = rcu.GetData(7)
+    if m == 4:
+        # E007 明确写了 4 光电：照它走
+        return 4
+    st = _site_trace_state()
+    if m == 7:
+        # E007 写了循迹卡但卡根本没应答（7 路全读回 255）-> 按 4 光电走。
+        #   以前这里死认 E007=7，4 光电的车会进循迹卡菜单扫 7 路 255，
+        #   屏幕上数字永远不变，看起来就是「扫不到光电」。
+        if st == 2:
+            return 4
+        return 7
+    # E007 没填：卡真能读到数据才按循迹卡走，否则按 4 光电
+    if st == 1:
         return 7
     return 4
 
@@ -1709,13 +1917,25 @@ def _site_scan_run(group, seconds, sh):
     else:
         top = 66
         h = 36
+    # ★ 先把这两路的探头灯打开：固件 GetLightSensor 只在 Flag_ADS==0 时初始化一次，
+    #   如果之前有程序把灯关了（SetLightSensorLed(p,0)），再读就是环境光常量，
+    #   数值怎么移动车都不变 —— 这就是「扫的时候数值没有变化」的直接原因。
+    for j in range(2):
+        try:
+            sensor.SetLightSensorLed(idx[j] + 1, 1)
+        except:
+            pass
     n = int(seconds * 20)
     if n < 8:
         n = 8
     buf = [[], []]
     for k in range(n):
         for j in range(2):
-            v = sensor.GetLightSensor(idx[j] + 1)
+            v = 0
+            try:
+                v = sensor.GetLightSensor(idx[j] + 1)
+            except:
+                v = 0
             buf[j].append(v)
             nm = na
             if j == 1:
@@ -1860,7 +2080,10 @@ def site_scan(group, seconds, hold, sh):
             if span > lim * 2:
                 span = lim * 2
             rcu.SetData(_SITE_SPAN_BASE + i, span)
-            sensor.SetLightSensorThreshold(i + 1, thr[j])
+            try:
+                sensor.SetLightSensorThreshold(i + 1, thr[j])
+            except:
+                pass
     if hold == 1:
         _ui_foot("点屏幕继续", sh)
         _site_hold()
@@ -2029,7 +2252,10 @@ def _site_trace_scan(group, seconds, sh):
                 why = "CH" + str(chs[j]) + " 只有 " + str(sp)
     if ok == 1:
         for j in range(nc):
-            trace.SetTraceV2Threshold(_SITE_TRACE_PORT, chs[j], thr[j])
+            try:
+                trace.SetTraceV2Threshold(_SITE_TRACE_PORT, chs[j], thr[j])
+            except:
+                pass
         _SITE_DONE[group] = 1        # 先标「已学」，结果页才知道还差哪组
     _site_trace_show(group, chs, ok, code, why, lo, hi, thr, okc, span_min, sh)
     return ok
@@ -2243,7 +2469,11 @@ def _tune_cz_ok(i):
     span = rcu.GetData(_TUNE_SPAN_BASE + i - 1)
     if span < _TUNE_MIN_SPAN or span > 4095:
         return False
-    mid = sensor.GetLightSensorThreshold(i)
+    mid = 0
+    try:
+        mid = sensor.GetLightSensorThreshold(i)
+    except:
+        return False
     if mid <= 0 or mid > 4095:
         return False
     half = span // 2
@@ -2286,38 +2516,61 @@ def _tune_cz_why():
     return "没有场地学习数据"
 
 
-def _tune_has_trace():
-    # 循迹卡：能读到 7 路 12 位模拟值（全 0 = 卡没插或没上电）
+def _tune_trace_state():
+    # 读 7 路模拟值判断循迹卡在不在：
+    #   1 = 卡在读（有数据）
+    #   2 = 没插卡（I2C 无应答，7 路全读回 0xFF = 255）
+    #   0 = 未知（全 0 / 超量程 / 读失败）
+    #   ★ 以前只判「和 > 0」：没插卡时 7 路全 255，和 = 1785 > 0，
+    #     4 光电的车一进自动整定就被误判成循迹卡 -> 误差永远读不到 ->
+    #     40 拍后报「读不到线」。
     try:
         s = 0
+        all255 = 1
         for i in range(1, 8):
             # 模拟值寄存器 = 20 + 通道；传 1~7 是无效寄存器，读回 0 会误判「没插卡」
             v = trace.GetTraceV2I2C(_TUNE_PORT, 20 + i)
             if v < 0 or v > 4095:
-                return False
+                return 0
+            if v != 255:
+                all255 = 0
             s = s + v
-        return s > 0
+        if all255 == 1:
+            return 2
+        if s == 0:
+            return 0
+        return 1
     except:
-        return False
+        return 0
+
+
+def _tune_has_trace():
+    return _tune_trace_state() == 1
 
 
 def _tune_detect():
     # 判断这次用的是哪种阵列，结果缓存进 _TUNE_MODE。
-    #   E007 = 7 -> 循迹卡，E007 = 4 -> 4 光电（设置程序里明确选过，照它走）
-    #   E007 没记录 -> 看哪边真的有数据，省得用户还得先去设置程序里选一遍
+    #   E007 = 7 -> 循迹卡，E007 = 4 -> 4 光电
+    #   E007 没记录（0）-> 看实测数据兜底
     global _TUNE_MODE
     m = rcu.GetData(7)
+    st = _tune_trace_state()
     if m == 7:
-        _TUNE_MODE = 1
+        # E007 写了循迹卡：只有 I2C 明确全读回 255（没插卡/没插好）才改按 4 光电
+        if st == 2:
+            _TUNE_MODE = 0
+        elif st == 1:
+            _TUNE_MODE = 1
+        elif _tune_has_cz():
+            _TUNE_MODE = 0
+        else:
+            _TUNE_MODE = 1
     elif m == 4:
+        # E007 明确写了 4 光电：照它走（不拿 I2C 读数去推翻）
         _TUNE_MODE = 0
     elif _tune_has_trace():
         # 先判卡：能实时读到 7 路有效模拟值是「硬证据」。
-        # E011~E014 只是历史学习数据，换过阵列不会自动清，
-        # 拿它当第一判据会把「插着卡、但以前学过 4 光电」的人判错。
         _TUNE_MODE = 1
-    elif _tune_has_cz():
-        _TUNE_MODE = 0
     else:
         _TUNE_MODE = 0
     return _TUNE_MODE
@@ -2400,12 +2653,24 @@ def _tune_err_trace():
 
 def _tune_prep_cz():
     # 4 光电：从 E011~E014（黑白差）+ 阈值（中点）还原压线光值
+    # ★ 先把探头灯打开：固件 GetLightSensor 只在 Flag_ADS==0 时初始化一次，
+    #   之前被 SetLightSensorLed(p,0) 关过灯的话，再读就是环境光常量。
+    for i in range(1, 5):
+        try:
+            sensor.SetLightSensorLed(i, 1)
+        except:
+            pass
     for i in range(1, 5):
         if not _tune_cz_ok(i):
             _TUNE_CZ_V[i - 1] = -1.0
             continue
         span = rcu.GetData(_TUNE_SPAN_BASE + i - 1)
-        mid = sensor.GetLightSensorThreshold(i)
+        mid = 0
+        try:
+            mid = sensor.GetLightSensorThreshold(i)
+        except:
+            _TUNE_CZ_V[i - 1] = -1.0
+            continue
         half = span // 2
         if _TUNE_WHITE == 1:
             _TUNE_CZ_V[i - 1] = mid + half
@@ -2424,14 +2689,24 @@ def _tune_prep_cz():
 def _tune_on_line(i):
     # 这一路是否压线：用控制器里的阈值（场地学习是逐路写的，混用不同款也不受影响）
     #   黑线：光值低于阈值 = 压线；白线：高于阈值 = 压线
-    mid = sensor.GetLightSensorThreshold(i)
+    mid = 0
+    try:
+        mid = sensor.GetLightSensorThreshold(i)
+    except:
+        mid = 0
     if mid <= 0 or mid > 4095:
         # 阈值没写过：退回官方数字量（它也是按逐路阈值判的）
-        d = sensor.GetLightSensorData(i)
+        try:
+            d = sensor.GetLightSensorData(i)
+        except:
+            return False
         if _TUNE_WHITE == 1:
             return d == 1
         return d == 0
-    v = sensor.GetLightSensor(i)
+    try:
+        v = sensor.GetLightSensor(i)
+    except:
+        return False
     if _TUNE_WHITE == 1:
         return v >= mid
     return v < mid
@@ -3373,6 +3648,12 @@ def servo_release(kind):
                     }
                     // 标题栏 / 底栏 / 分隔线只画一次，跟着初始化走
                     initLines.push('_ui_head("角度")');
+                    // 标题栏右侧把当前生效的三个配置地址摊出来（灰字）：
+                    //   转出来角度不对时一眼能看出是 E005 电机类型 / E016 轮距 /
+                    //   E017 轮径 哪个填错了，不用再猜。
+                    initLines.push(
+                        `rcu.SetDisplayStringXY(${screenW(SH) - 184}, 6, "E5=" + str(rcu.GetData(5)) + " E16=" + str(rcu.GetData(16)) + " E17=" + str(rcu.GetData(17)), _UI_C_DIM, 0x0000, 0)`
+                    );
                     initLines.push(
                         "rcu.SetLCDRectangle2(0, " +
                             Y_BODY_RULE +
@@ -3556,7 +3837,13 @@ def servo_release(kind):
                     //   屏幕上显示的也是实际数值，而不是变量名。
                     const btnFn = () => {
                         Py.functionNames_["马达编码-按钮"] =
-                            "\ndef _mc_btn(on):\n" +
+                            "\ndef _mc_spd_txt(v):\n" +
+                            "    try:\n" +
+                            "        return str(int(v))\n" +
+                            "    except:\n" +
+                            '        return "--"\n' +
+                            "\n" +
+                            "\ndef _mc_btn(on, spd=0):\n" +
                             "    if on == 1:\n" +
                             '        _ui_head("马达编码 · 巡线中")\n' +
                             `        _ui_foot("左键 清零 · 点屏幕任意处停", ${SH})\n` +
@@ -3578,7 +3865,7 @@ def servo_release(kind):
                             `        _ui_ctext(${BTN_X}, ${BTN_TY}, ${BTN_W}, "点屏幕任意处 停止", _UI_C_TXT)\n` +
                             "    else:\n" +
                             `        _ui_btn(${BTN_X}, ${BTN_Y}, ${BTN_W}, ${BTN_H}, _UI_C_HI)\n` +
-                            `        _ui_ctext(${BTN_X}, ${BTN_TY}, ${BTN_W}, "开始巡线 速度 " + str(int(${spd})), _UI_C_TXT)\n`;
+                            `        _ui_ctext(${BTN_X}, ${BTN_TY}, ${BTN_W}, "开始巡线 速度 " + _mc_spd_txt(spd), _UI_C_TXT)\n`;
                     };
 
                     if (inPanel()) {
@@ -3628,18 +3915,25 @@ def servo_release(kind):
                     Py.functionNames_["巡线驱动"] = DRIVE_CORE;
 
                     // 巡线中每 3 拍刷一次数值，顺带刷标题栏右上角的脱线提示
+                    // 缩进 4 层（16 空格）：必须落在 if _tick >= 3: 里面，
+                    // 否则会变成每 0.02 秒重画 11 行字，界面卡、巡线拍也被拖慢
                     const frameDraw =
-                        ind(draws.concat(avgDraw("avg")), 3) +
+                        ind(draws.concat(avgDraw("avg")), 4) +
                         "\n" +
-                        ind(lostLines, 3);
+                        ind(lostLines, 4);
 
                     Py.functionNames_["显示马达编码值"] =
                         "\ndef show_motor_code():\n" +
                         // 带巡线时静态画面全交给 _mc_btn 画（它会清屏重绘），
                         // 这里只做一次编码清零，省一遍画了马上被盖掉的绘制
                         ind(reset, 1) +
-                        `\n    _drv_cfg(${lineVal})\n` +
-                        "\n    _mc_btn(0)\n" +
+                        "\n    try:\n" +
+                        `        _drv_cfg(${lineVal})\n` +
+                        "    except:\n" +
+                        // 取增益 / 读阈值任何一步失败都不能让屏幕空白：
+                        //   以前 _drv_cfg 抛异常直接退出，界面还没画就什么都没了
+                        "        pass\n" +
+                        `    _mc_btn(0, ${spd})\n` +
                         "    _run = 0\n" +
                         "    _tick = 0\n" +
                         "    while True:\n" +
@@ -3655,14 +3949,17 @@ def servo_release(kind):
                         "            _tx = rcu.GetTouchScreenX()\n" +
                         "            _ty = rcu.GetTouchScreenY()\n" +
                         "            _n = 0\n" +
-                        "            while rcu.GetTouchScreen() and _n < 40:\n" +
+                        "            while rcu.GetTouchScreen() and _n < 20:\n" +
                         "                rcu.SetWaitForTime(0.05)\n" +
                         "                _n = _n + 1\n" +
                         "            if _run == 0:\n" +
                         `                if ${BTN_X} <= _tx and _tx <= ${BTN_X + BTN_W} and ${BTN_Y} <= _ty and _ty <= ${BTN_Y + BTN_H}:\n` +
                         ind(reset, 5) +
                         "\n" +
-                        "                    _drv_reset()\n" +
+                        "                    try:\n" +
+                        "                        _drv_reset()\n" +
+                        "                    except:\n" +
+                        "                        pass\n" +
                         "                    _run = 1\n" +
                         "                    _tick = 2\n" + // 下一拍立刻重画数值，不留空白
                         "                    _mc_btn(1)\n" +
@@ -3670,9 +3967,17 @@ def servo_release(kind):
                         "                _run = 0\n" +
                         "                _drv_stop()\n" +
                         "                _tick = 2\n" +
-                        "                _mc_btn(0)\n" +
+                        `                _mc_btn(0, ${spd})\n` +
                         "        if _run == 1:\n" +
-                        `            _drv_step(${spd})\n` +
+                        "            try:\n" +
+                        `                _drv_step(${spd})\n` +
+                        "            except:\n" +
+                        // 巡线一拍里任何异常（阵列没接 / 读阈值失败）都停车回静态页，
+                        // 不能把程序打死留个黑屏
+                        "                _run = 0\n" +
+                        "                _drv_stop()\n" +
+                        "                _tick = 2\n" +
+                        `                _mc_btn(0, ${spd})\n` +
                         "            _tick = _tick + 1\n" +
                         "            if _tick >= 3:\n" +
                         "                _tick = 0\n" +

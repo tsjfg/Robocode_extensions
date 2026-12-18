@@ -206,25 +206,33 @@ def _ui_svo_rel(p):
 #   角度 = 两轮走过的弧长差 / 轮距，而弧长 = 编码值 / 每圈编码 × 轮周长
 #   化简后：角度(度) = (左轮 - 右轮) × 轮径 × 180 / (每圈编码 × 轮距)
 #   正数 = 右转（顺时针），和「转角度」积木同号
-#   ★ E016/E017 的合法范围必须和 PID巡线 的 wheel_base()/wheel_d() 完全一致：
-#     以前 E016 允许 5~50cm、E017 允许 3~20cm，控制器里一个脏值（比如 E016=50
-#     被当成 5cm）会让角度直接放大 2.4 倍（转 90° 显示 220°）。
-_UI_WHEEL_D_TAB = [6.5, 7.0]   # 只作兜底：E017 / E004 都读不到时才用（下标 0 小 / 1 大）
+#   ★ 这里的几何必须和 PID巡线 的 wheel_d() / PID_WHEEL_B / enc_cpr() 完全一致：
+#     显示角度 只是把「转角度」积木的编码 -> 角度反过来算，任何一处不一致
+#     都会出现「车实际转了 90°、屏幕显示别的数」。
+#       · 轮径：E017 在 30~200（3.0~20.0cm）直接用；否则按 E004 查表
+#       · 轮距：读 E008（毫米 mm，60~400mm 合法），没填/脏数据回退 12.0；
+#         和 PID巡线 的 wheel_b() 完全同口径（E016 是旧地址，不再读）
+#       · 每圈编码：按 E005 查表
+_UI_WHEEL_D_TAB = [6.5, 7.0]   # 只作兜底：E017 没填 / 脏数据时按 E004 查表（下标 0 小 / 1 大）
 _UI_WHEEL_D = 6.5      # 轮径 cm，E017 和 E004 都没填时用这个
-_UI_WHEEL_B = 12.0     # 轮距 cm，E016 没写时用这个
+_UI_WHEEL_B = 12.0     # 默认轮距 cm（E008 没填 / 脏数据时兜底，和 PID巡线 一致）
+_UI_WHEEL_B_ADDR = 8   # E008：轮距（mm，整数）—— 和 PID巡线 共用
+_UI_WHEEL_B_MIN = 60   # E008 合法范围：6.0 ~ 40.0cm（和 PID巡线 一致）
+_UI_WHEEL_B_MAX = 400
+_UI_WHEEL_D_MIN = 30   # E017 合法范围：3.0 ~ 20.0cm（和 PID巡线 一致）
+_UI_WHEEL_D_MAX = 200
 _UI_CPR_TAB = [360, 2048, 360]   # 每圈编码值：白红 BE-3582 / 灰红 BE-9523 / 小型 BE-3579
 
 
 def _ui_geo():
-    # 轮径：优先读 E017（「初始化」积木写进去的轮径 ×10，单位 0.1cm）——
-    #       换非标轮胎只改控制器一个地址，这里和 PID巡线 自动一致，不用两边各填一遍。
-    #       E017 没写（老版本扩展 / 没跑过初始化）-> 退回 E004 轮胎类型查表。
-    # 轮距：读 E016（同上，单位 0.1cm）。
-    # 都读不到就用上面的默认值，保证不会除零。
+    # 轮径：和 PID巡线 wheel_d() 同一套：
+    #   E017 在 30~200（3.0~20.0cm）-> 直接用（「初始化」会把生效值回写进来）
+    #   E017 没填 / 脏数据 -> 按 E004 轮胎类型查表（2 大轮胎 7.0 / 其它 6.5）
+    # 轮距：读 E008（毫米 mm，合法 60~400mm 即 6.0~40.0cm），没填/脏数据回退
+    # _UI_WHEEL_B = 12.0，和 PID巡线 的 wheel_b() 完全一致（E016 旧地址不再读）。
     d = _UI_WHEEL_D
-    b = _UI_WHEEL_B
     v = rcu.GetData(17)         # E017：轮径 × 10
-    if 40 <= v <= 120:          # 4.0 ~ 12.0 cm 才算合理（常见轮 Φ50~Φ120），防脏数据
+    if _UI_WHEEL_D_MIN <= v <= _UI_WHEEL_D_MAX:
         d = v / 10.0
     else:
         t = rcu.GetData(4)      # E004：轮胎类型（E017 没填时的兜底）
@@ -232,13 +240,12 @@ def _ui_geo():
             d = _UI_WHEEL_D_TAB[1]
         elif t == 1:
             d = _UI_WHEEL_D_TAB[0]
-    v = rcu.GetData(16)         # E016：轮距 × 10
-    if 80 <= v <= 300:          # 8.0 ~ 30.0 cm 才算合理，防脏数据
-        b = v / 10.0
     if d <= 0.1:
         d = _UI_WHEEL_D
-    if b <= 0.1:
-        b = _UI_WHEEL_B
+    b = _UI_WHEEL_B
+    vb = rcu.GetData(8)         # E008：轮距（mm，整数），除以 10 换成 cm
+    if _UI_WHEEL_B_MIN <= vb <= _UI_WHEEL_B_MAX:
+        b = vb / 10.0
     return d, b
 
 
@@ -313,6 +320,29 @@ def _ui_ctext(x, y, w, s, c):
     if xx < x:
         xx = x
     rcu.SetDisplayStringXY(xx, y, s, c, 0x0000, 0)
+
+
+def _ui_touch():
+    # 读一次点击并等手指抬起：返回 (x, y)；没点到 / 读不到返回 (0, 0)
+    #   ★ GetTouchScreen() 为真、X/Y 却读回 0：固件触摸滤波在刚按下或读太快时
+    #     会清一次表。只读一次会把这次点击直接丢掉（表现就是「点了没反应」）。
+    #     保持按住的状态下重读几次，读到有效坐标为止。
+    #   ★ 必须等抬手再返回，否则一次长按会被连续判成好几次点击。
+    n = 0
+    while n < 12:
+        if not rcu.GetTouchScreen():
+            return 0, 0
+        x = rcu.GetTouchScreenX()
+        y = rcu.GetTouchScreenY()
+        if x > 0 and y > 0:
+            m = 0
+            while rcu.GetTouchScreen() and m < 20:
+                rcu.SetWaitForTime(0.05)
+                m = m + 1
+            return x, y
+        n = n + 1
+        rcu.SetWaitForTime(0.02)
+    return 0, 0
 `;
 
         const DRIVE_CORE = `
@@ -409,8 +439,9 @@ def _drv_take_pid():
 def _drv_trace_state():
     # 读 7 路模拟值判断循迹卡在不在：
     #   1 = 卡在读（有数据）
-    #   2 = 没插卡（I2C 无应答，7 路全读回 0xFF = 255）
+    #   2 = 没插卡（I2C 无应答，读回 0xFF = 255）
     #   0 = 未知（全 0 / 超量程 / 读失败）
+    #   ★ 8 位量程（0~255）时白底全 255 不等于没插卡，用命令 9 的状态位图区分
     try:
         s = 0
         all255 = 1
@@ -422,10 +453,16 @@ def _drv_trace_state():
             if v != 255:
                 all255 = 0
             s = s + v
-        if all255 == 1:
-            return 2
         if s == 0:
             return 0
+        if all255 == 1:
+            try:
+                b = trace.GetTraceV2I2C(_DRV_PORT, 9)
+                if b >= 0 and b <= 127:
+                    return 1
+            except:
+                pass
+            return 2
         return 1
     except:
         return 0
@@ -963,7 +1000,7 @@ def _ar_k():
 
 def _ar_body_deg():
     # 车体转角 = (左 - 右) * k，和 _ui_body_deg() 同一个式子，
-    # 但走缓存的 k，不每帧重读 E017 / E016 / E005
+    # 但走缓存的 k，不每帧重读 E017 / E008 / E005
     return (motor.GetMotorCode(1) - motor.GetMotorCode(2)) * _ar_k()
 
 
@@ -1039,7 +1076,7 @@ def _ar_line(i):
 #  ★ 为什么自己写走/转，不调「PID巡线」的 go_dist / turn_angle：
 #    那两个函数只在拖了巡线积木时才会被注入到程序里。只拖「动作记录」
 #    的人一按回放就 NameError。这里自带一套编码闭环，自包含。
-#    换算用的还是同一套几何（_ui_geo 读 E017/E016，_UI_CPR_TAB 按 E005），
+#    换算用的还是同一套几何（_ui_geo 读 E017/E008，_UI_CPR_TAB 按 E005），
 #    所以角度和巡线扩展的 turn_counts() 是同一个数。
 # ============================================================
 
@@ -1371,13 +1408,8 @@ def _ar_list(sh):
                 m = m + 1
             _AR_SEL = -1
             return
-        if rcu.GetTouchScreen():
-            tx = rcu.GetTouchScreenX()
-            ty = rcu.GetTouchScreenY()
-            m = 0
-            while rcu.GetTouchScreen() and m < 20:
-                rcu.SetWaitForTime(0.05)
-                m = m + 1
+        tx, ty = _ui_touch()
+        if tx > 0:
             if BY <= ty and ty <= BY + BH:
                 # 底部按钮
                 if pages > 1:
@@ -1459,7 +1491,7 @@ def record_actions(port, sh, panel=0):
     _AR_PAGE = 0
     _AR_SEL = -1
     _AR_PANEL = int(panel)
-    _AR_K = 0.0        # 清掉几何缓存：每次进界面重读一次 E017/E016/E005
+    _AR_K = 0.0        # 清掉几何缓存：每次进界面重读一次 E017/E008/E005
 
     sh = int(sh)
     sw = _UI_SW
@@ -1526,12 +1558,6 @@ def record_actions(port, sh, panel=0):
         #   现在只在进界面 / 从汇总页回来时画一次，之后原地刷新数值。
         _ui_head("动作记录")
         rcu.SetDisplayStringXY(sw - 96, 6, _ar_fit("已记 " + str(len(_AR_KIND)) + " 步", 88), _UI_C_HI, 0x0000, 0)
-        # 五行左边的竖条：提示「这行能点」，高度和文字一样（16px）才不歪
-        i = 0
-        while i < 5:
-            c = _ar_c(i)
-            rcu.SetLCDRectangle2(4, Y1 + i * DY, 3, 16, 1, c[2])
-            i = i + 1
         c = _ar_c(0)
         rcu.SetDisplayStringXY(12, Y1, "编码", c[0], 0x0000, 0)
         c = _ar_c(1)
@@ -1583,14 +1609,8 @@ def record_actions(port, sh, panel=0):
                 rcu.SetWaitForTime(0.05)
                 m = m + 1
             return 1
-        if rcu.GetTouchScreen():
-            tx = rcu.GetTouchScreenX()
-            ty = rcu.GetTouchScreenY()
-            # 等抬手：按住不放会被连续判成好几次
-            n = 0
-            while rcu.GetTouchScreen() and n < 20:
-                rcu.SetWaitForTime(0.05)
-                n = n + 1
+        tx, ty = _ui_touch()
+        if tx > 0:
             # 1) 先看落在哪一行（行高 DY，上下各让 2px，防相邻行误触）
             hit = -1
             i = 0
@@ -1679,9 +1699,17 @@ def record_actions(port, sh, panel=0):
 # ============================================================
 
 _SITE_MIN_SPAN = 200        # 4 光电：单路黑白差小于这个 -> 这一路算没扫到（混用弱路常在这附近）
-_SITE_TRACE_MIN = 40        # 循迹卡：单通道黑白差（相对值 0~255）小于这个算没扫到
+_SITE_TRACE_MIN = 40        # 循迹卡：单通道黑白差小于这个算没扫到（8 位量程 0~255）
+_SITE_TRACE_MIN12 = 400     # 循迹卡 12 位量程（0~4095）时的门槛（约 10% 满量程）
 _SITE_SPAN_REL = 45         # 4 光电：P2/P3 黑白差差太多（小的不到大的 45%）-> 判「混用不同款」
 _SITE_TRACE_PORT = 1        # 循迹卡插在哪个端口（P1~P8）
+
+
+def _site_trace_min(hi):
+    # 单通道黑白差门槛：按读数高位判断量程（8 位 0~255 / 12 位 0~4095）
+    if hi > 255:
+        return _SITE_TRACE_MIN12
+    return _SITE_TRACE_MIN
 
 # ---- 「让车记住」：扫完把黑白差写进控制器的用户自由存放区 ----
 #   E001~E007 是官方的「用户自由存放数据区」，明文、可读可写、断电不丢；
@@ -1721,8 +1749,11 @@ def _site_done_tip(group):
 def _site_trace_state():
     # 读 7 路模拟值判断循迹卡在不在：
     #   1 = 卡在读（有数据）
-    #   2 = 没插卡（I2C 无应答，7 路全读回 0xFF = 255）
+    #   2 = 没插卡（I2C 无应答，读回 0xFF = 255）
     #   0 = 未知（全 0 / 超量程 / 读失败）
+    #   ★ 模拟值只有 8 位（0~255）时，白底/全白本来就可能是 7 路全 255，
+    #     不能直接当「没插卡」。用命令 9 的 7 位状态位图区分：
+    #     卡在：位图 0~127；没插卡：I2C 读回 0xFF = 255。
     try:
         s = 0
         all255 = 1
@@ -1733,10 +1764,16 @@ def _site_trace_state():
             if v != 255:
                 all255 = 0
             s = s + v
-        if all255 == 1:
-            return 2
         if s == 0:
             return 0
+        if all255 == 1:
+            try:
+                b = trace.GetTraceV2I2C(_SITE_TRACE_PORT, 9)
+                if b >= 0 and b <= 127:
+                    return 1
+            except:
+                pass
+            return 2
         return 1
     except:
         return 0
@@ -2121,13 +2158,8 @@ def _site_tap():
     while True:
         if rcu.GetLeftButton():
             return -1, -1
-        if rcu.GetTouchScreen():
-            x = rcu.GetTouchScreenX()
-            y = rcu.GetTouchScreenY()
-            n = 0
-            while rcu.GetTouchScreen() and n < 40:
-                rcu.SetWaitForTime(0.05)
-                n = n + 1
+        x, y = _ui_touch()
+        if x > 0:
             return x, y
         rcu.SetWaitForTime(0.05)
 
@@ -2245,7 +2277,7 @@ def _site_trace_scan(group, seconds, sh):
             if code == 0:
                 code = 1
                 why = "CH" + str(chs[j]) + " 一直没压线"
-        elif sp < _SITE_TRACE_MIN:
+        elif sp < _site_trace_min(hi[j]):
             ok = 0
             if code == 0:
                 code = 2
@@ -2293,7 +2325,7 @@ def _site_trace_show(group, chs, ok, code, why, lo, hi, thr, okc, span_min, sh):
         else:
             line = "CH" + str(chs[j]) + "  阈" + str(thr[j]) + "  差" + str(sp)
             c = _UI_C_TXT
-            if sp < _SITE_TRACE_MIN:
+            if sp < _site_trace_min(hi[j]):
                 c = _UI_C_BAD
         rcu.SetDisplayStringXY(8, top + j * hh, _ui_pad(line, 22), c, 0x0000, 0)
     if ok == 1:
@@ -2373,7 +2405,8 @@ def site_panel(seconds, sh):
 
 _TUNE_PORT     = 1        # 循迹卡插在哪个端口
 _TUNE_BASE     = 50       # 整定时的默认基础速度（积木上的「速度」参数会覆盖它）
-_TUNE_CONTRAST = 300      # 循迹卡模拟值极差门槛（和 PID巡线 一致）
+_TUNE_CONTRAST = 300      # 循迹卡模拟值极差门槛（12 位量程 0~4095）
+_TUNE_CONTRAST8 = 30      # 循迹卡模拟值极差门槛（8 位量程 0~255：固件返回 unsigned char）
 _TUNE_ON       = 50       # 黑度门槛（和 PID巡线 一致）
 _TUNE_TICK_HZ  = 200      # 兜底控制频率（拍/秒）；实际频率开机时实测，见 _tune_hz()
 _TUNE_MIN_A    = 8.0      # 幅值小于这个 -> 车根本没摆起来，失败
@@ -2419,6 +2452,9 @@ except:
 # 现在 E007 没记录时先看哪边真的有数据，并缓存下来（不能每拍都去读 I2C）。
 _TUNE_MODE    = -1
 _TUNE_DIAG    = ""        # 失败时的诊断信息（E007 / E011~E014 实际值）
+_TUNE_ST      = 0         # 最近一次判卡结果（1 有卡 / 2 没卡 / 0 未知），失败时显示
+_TUNE_LO      = 0         # 最近一拍 7 路模拟值最小值，失败时显示
+_TUNE_HI      = 0         # 最近一拍 7 路模拟值最大值，失败时显示
 
 # 4 光电：从场地学习存下的数据还原「压线光值」和「黑白差（带符号）」
 _TUNE_CZ_V = [-1.0, -1.0, -1.0, -1.0]
@@ -2519,11 +2555,13 @@ def _tune_cz_why():
 def _tune_trace_state():
     # 读 7 路模拟值判断循迹卡在不在：
     #   1 = 卡在读（有数据）
-    #   2 = 没插卡（I2C 无应答，7 路全读回 0xFF = 255）
+    #   2 = 没插卡（I2C 无应答，读回 0xFF = 255）
     #   0 = 未知（全 0 / 超量程 / 读失败）
-    #   ★ 以前只判「和 > 0」：没插卡时 7 路全 255，和 = 1785 > 0，
-    #     4 光电的车一进自动整定就被误判成循迹卡 -> 误差永远读不到 ->
-    #     40 拍后报「读不到线」。
+    #   ★ 模拟值只有 8 位（0~255）时，白底/全白本来就是 7 路全 255，
+    #     不能直接当「没插卡」—— 以前 4 光电车没插卡全 255 会被误判成循迹卡，
+    #     现在 8 位卡放在白底上全 255 又会被误判成没插卡（找不到循迹卡）。
+    #     用命令 9 的 7 位状态位图区分：卡在 -> 0~127；没插卡 -> 0xFF=255。
+    global _TUNE_ST
     try:
         s = 0
         all255 = 1
@@ -2531,16 +2569,28 @@ def _tune_trace_state():
             # 模拟值寄存器 = 20 + 通道；传 1~7 是无效寄存器，读回 0 会误判「没插卡」
             v = trace.GetTraceV2I2C(_TUNE_PORT, 20 + i)
             if v < 0 or v > 4095:
+                _TUNE_ST = 0
                 return 0
             if v != 255:
                 all255 = 0
             s = s + v
-        if all255 == 1:
-            return 2
         if s == 0:
+            _TUNE_ST = 0
             return 0
+        if all255 == 1:
+            try:
+                b = trace.GetTraceV2I2C(_TUNE_PORT, 9)
+                if b >= 0 and b <= 127:
+                    _TUNE_ST = 1
+                    return 1
+            except:
+                pass
+            _TUNE_ST = 2
+            return 2
+        _TUNE_ST = 1
         return 1
     except:
+        _TUNE_ST = 0
         return 0
 
 
@@ -2588,9 +2638,7 @@ def _tune_diag():
     # （这两路才是误差来源），P1/P4 只影响路口判断，不影响整定。
     m = rcu.GetData(7)
     if _tune_trace_on():
-        if m == 7:
-            return "E007=7 循迹卡"
-        return "E007=" + str(m) + " 按循迹卡走"
+        return "E7=" + str(m) + " st" + str(_TUNE_ST) + " " + str(int(_TUNE_LO)) + "-" + str(int(_TUNE_HI))
     s = "P2 " + str(rcu.GetData(_TUNE_SPAN_BASE + 1)) + "  P3 " + str(rcu.GetData(_TUNE_SPAN_BASE + 2))
     return s + "  E007=" + str(m)
 
@@ -2612,6 +2660,7 @@ def _tune_hold():
 
 def _tune_err_trace():
     # 循迹卡：7 路模拟值做重心法（和 PID巡线 的 trace_black 同一套）
+    global _TUNE_LO, _TUNE_HI
     lo = 4095
     hi = 0
     raw = [0, 0, 0, 0, 0, 0, 0, 0]
@@ -2629,7 +2678,15 @@ def _tune_err_trace():
         if v > hi:
             hi = v
     span = hi - lo
-    if span < _TUNE_CONTRAST:
+    _TUNE_LO = lo
+    _TUNE_HI = hi
+    # 量程自适应：固件 GetTraceV2I2C 返回 unsigned char，卡片模拟值可能只有
+    # 8 位（0~255）—— 这时极差永远到不了 300，旧代码会一直判「读不到线」。
+    if hi > 255:
+        cmin = _TUNE_CONTRAST
+    else:
+        cmin = _TUNE_CONTRAST8
+    if span < cmin:
         return (0.0, False)          # 没有对比度：全白 / 全黑 / 卡装太高
     sum_v = 0.0
     sum_w = 0.0
@@ -3649,10 +3706,10 @@ def servo_release(kind):
                     // 标题栏 / 底栏 / 分隔线只画一次，跟着初始化走
                     initLines.push('_ui_head("角度")');
                     // 标题栏右侧把当前生效的三个配置地址摊出来（灰字）：
-                    //   转出来角度不对时一眼能看出是 E005 电机类型 / E016 轮距 /
+                    //   转出来角度不对时一眼能看出是 E005 电机类型 / E008 轮距 /
                     //   E017 轮径 哪个填错了，不用再猜。
                     initLines.push(
-                        `rcu.SetDisplayStringXY(${screenW(SH) - 184}, 6, "E5=" + str(rcu.GetData(5)) + " E16=" + str(rcu.GetData(16)) + " E17=" + str(rcu.GetData(17)), _UI_C_DIM, 0x0000, 0)`
+                        `rcu.SetDisplayStringXY(${screenW(SH) - 136}, 6, "E5=" + str(rcu.GetData(5)) + " E8=" + str(rcu.GetData(8)) + " D" + _ui_f1(_ui_geo()[0]), _UI_C_DIM, 0x0000, 0)`
                     );
                     initLines.push(
                         "rcu.SetLCDRectangle2(0, " +
@@ -3945,13 +4002,8 @@ def servo_release(kind):
                         "        if rcu.GetLeftButton():\n" +
                         ind(reset, 3) +
                         "\n" +
-                        "        if rcu.GetTouchScreen():\n" +
-                        "            _tx = rcu.GetTouchScreenX()\n" +
-                        "            _ty = rcu.GetTouchScreenY()\n" +
-                        "            _n = 0\n" +
-                        "            while rcu.GetTouchScreen() and _n < 20:\n" +
-                        "                rcu.SetWaitForTime(0.05)\n" +
-                        "                _n = _n + 1\n" +
+                        "        _tx, _ty = _ui_touch()\n" +
+                        "        if _tx > 0:\n" +
                         "            if _run == 0:\n" +
                         `                if ${BTN_X} <= _tx and _tx <= ${BTN_X + BTN_W} and ${BTN_Y} <= _ty and _ty <= ${BTN_Y + BTN_H}:\n` +
                         ind(reset, 5) +
@@ -4170,8 +4222,17 @@ def servo_release(kind):
                     L.push(I + "_p_draw_panel()");
                     L.push(I + "while True:");
                     L.push(I + "    if rcu.GetTouchScreen():");
-                    L.push(I + "        _p_x = rcu.GetTouchScreenX()");
-                    L.push(I + "        _p_y = rcu.GetTouchScreenY()");
+                    // 刚按下时固件触摸滤波偶尔会把坐标清成 0：按住状态下重读几次
+                    L.push(I + "        _p_x = 0");
+                    L.push(I + "        _p_y = 0");
+                    L.push(I + "        _p_k = 0");
+                    L.push(I + "        while _p_k < 12:");
+                    L.push(I + "            _p_x = rcu.GetTouchScreenX()");
+                    L.push(I + "            _p_y = rcu.GetTouchScreenY()");
+                    L.push(I + "            if _p_x > 0 and _p_y > 0:");
+                    L.push(I + "                break");
+                    L.push(I + "            _p_k = _p_k + 1");
+                    L.push(I + "            rcu.SetWaitForTime(0.02)");
                     L.push(I + "        while rcu.GetTouchScreen():");
                     L.push(I + "            rcu.SetWaitForTime(0.05)");
                     // 找最近的格子

@@ -324,25 +324,46 @@ def _ui_ctext(x, y, w, s, c):
 
 def _ui_touch():
     # 读一次点击并等手指抬起：返回 (x, y)；没点到 / 读不到返回 (0, 0)
-    #   ★ GetTouchScreen() 为真、X/Y 却读回 0：固件触摸滤波在刚按下或读太快时
-    #     会清一次表。只读一次会把这次点击直接丢掉（表现就是「点了没反应」）。
-    #     保持按住的状态下重读几次，读到有效坐标为止。
-    #   ★ 必须等抬手再返回，否则一次长按会被连续判成好几次点击。
-    n = 0
-    while n < 12:
-        if not rcu.GetTouchScreen():
-            return 0, 0
+    #   ★ 先判一次 GetTouchScreen()，之后连着读 X/Y，重试过程中不要再调 GetTouchScreen()：
+    #     固件 ReadTouchState() 每次都会把触摸滤波状态机清 0，夹在 X/Y 之间反复清
+    #     会导致坐标一直读回 0（点了没反应）。任务面板能点的写法就是连着读 X/Y。
+    #   ★ X/Y 未触摸返回 0，贴边会夹到 1，所以 > 2 才算真点到；
+    #     就算 GetTouchScreen() 不灵，只要 X/Y 读到有效坐标也算点到。
+    #   ★ 必须等抬手（连续两次读到无效坐标）再返回，否则一次长按会被判成好几次点击。
+    #   ★ 全程包 try：触摸接口任何一步不支持 / 抛异常都当「没点到」，
+    #     不能让调用它的界面循环直接崩掉（否则屏幕只剩静态框线、也点不动）。
+    try:
+        pressed = rcu.GetTouchScreen()
         x = rcu.GetTouchScreenX()
         y = rcu.GetTouchScreenY()
-        if x > 0 and y > 0:
-            m = 0
-            while rcu.GetTouchScreen() and m < 20:
-                rcu.SetWaitForTime(0.05)
-                m = m + 1
-            return x, y
-        n = n + 1
-        rcu.SetWaitForTime(0.02)
-    return 0, 0
+        if x > 2 and y > 2:
+            pressed = 1
+        if not pressed:
+            return 0, 0
+        n = 1
+        while n < 12 and (x <= 2 or y <= 2):
+            rcu.SetWaitForTime(0.02)
+            x = rcu.GetTouchScreenX()
+            y = rcu.GetTouchScreenY()
+            n = n + 1
+        if x <= 2 or y <= 2:
+            return 0, 0
+        m = 0
+        low = 0
+        while m < 20:
+            rcu.SetWaitForTime(0.05)
+            rx = rcu.GetTouchScreenX()
+            ry = rcu.GetTouchScreenY()
+            if rx <= 2 or ry <= 2:
+                low = low + 1
+                if low >= 2:
+                    break
+            else:
+                low = 0
+            m = m + 1
+        return x, y
+    except:
+        return 0, 0
 `;
 
         const DRIVE_CORE = `
@@ -2414,6 +2435,7 @@ _TUNE_MAX_A    = 98.0     # |误差| 连续超这个 -> 快脱线了，中止
 _TUNE_BIG_N    = 25       # 要连续这么多拍才算「真脱线」（4 光电摆到边缘会瞬时擦一下 98）
 _TUNE_LOST     = 40       # 连续这么多拍读不到线 -> 失败
 _TUNE_LOST_REV = 4        # 连续这么多拍读不到线 -> 先反打方向找回来（不是直接判失败）
+_TUNE_NOSEE_N  = 400      # 4 光电连续这么多拍误差都在滞环内且从没见过线 -> 没扫到线，提前中止
 _TUNE_HYST     = 5.0      # 继电器滞环宽度（误差量纲 ±100）。太小会停在平衡点
 _TUNE_PEAK_PCT = 85       # 半周期幅值取 85 分位，不用最大值（抗单拍饱和尖峰）
 _TUNE_VREF     = 80.0     # 电压补偿基准（和 PID巡线 的 PID_VOLT_REF 一致）
@@ -2436,6 +2458,9 @@ _TUNE_WHY     = ""
 _TUNE_AMP_USED = 0.0      # 本次实际使用的振幅（电压补偿 / 速度钳制之后的真实值）
 _TUNE_SPD_USED = 0.0      # 本次实际使用的基础速度（同上）
 _TUNE_HZ      = 200.0     # 实测控制频率（拍/秒），用来把「秒」换算成拍
+_TUNE_T0      = -1        # 整定循环开始时的 ticks_ms（-1 = 没时钟）
+_TUNE_SECS    = 6.0       # 本次「最长秒数」
+_TUNE_ELAPSED = -1.0      # 本次实际用时（秒，-1 = 没时钟）
 
 # 整定循环里要读时钟才知道自己跑多快。MicroPython 标准有 time.ticks_ms，
 # 但精简固件不一定有 —— 拿不到就退回 _TUNE_TICK_HZ 的估算值，功能不受影响。
@@ -2822,22 +2847,31 @@ def _tune_pct(buf, p):
 
 def _tune_plan(base, amp):
     # 按当前电压算出「真正会发出去」的基础速度和振幅，返回 (b, a, 电压, vk)。
-    # 电压补偿会把两者一起放大，放大后不能撞 100 —— 撞了 clamp 会偷偷削掉振幅，
-    # 而 Ku 又按名义振幅算，Kp 就会偏大。所以准备页和主循环必须用同一份结果。
+    #   b 基础速度、a 差速振幅，实际两轮 = b+a / b-a（都钳在 0~100）。
+    #   ★ 两条硬约束：
+    #       外轮 b+a <= 100
+    #       内轮 b-a >= 8（内轮始终朝前转；内轮反转车是原地扭不是左右摆）
+    #     合起来 a <= (100-8)/2 = 46 —— 所以振幅最大只有 46，写 80 也发不出去。
+    #   ★ 先保振幅、再给基础速度让位：以前把基础速度顶到 92，振幅只剩 8，
+    #     高速度 + 低电压时直接判「摆不起来」，用户写的振幅等于被吃掉了。
+    #     现在振幅按电压补偿后最多 46，基础速度按 [a+8, 100-a] 钳进去，
+    #     两者都发得出去，Ku 也是按真实振幅算的。
     v = rcu.GetInVotage()
     vk = 1.0
     if v > 0:
         vk = _TUNE_VREF / v
-    b = base * vk
-    # 振幅不能吃光基础速度：留 8 的余量，保证内轮始终朝前转。
-    # 内轮反转后车是「原地扭」而不是「左右摆」，测出来全是错的。
-    if b > 92.0:
-        b = 92.0
     a = amp * vk
-    if a > 100.0 - b:
-        a = 100.0 - b
+    if a > 46.0:
+        a = 46.0
     if a < 0.0:
         a = 0.0
+    b = base * vk
+    bmin = a + 8.0
+    bmax = 100.0 - a
+    if b > bmax:
+        b = bmax
+    if b < bmin:
+        b = bmin
     return (b, a, v, vk)
 
 
@@ -2853,6 +2887,10 @@ def _tune_hz():
         t0 = _tune_time.ticks_ms()
         for i in range(40):
             _tune_err()
+            # 主循环每拍还要写两次电机；只量读传感器会把 4 光电的循环速度高估，
+            # 「最长 6 秒」实际跑成十几秒
+            motor.SetMotor(1, 0)
+            motor.SetMotor(2, 0)
         dt = _tune_time.ticks_diff(_tune_time.ticks_ms(), t0)
     except:
         # 固件没有 ticks_ms / 阵列读不到 -> 老实用估算值，不影响整定
@@ -2895,6 +2933,7 @@ def _tune_loop(amp, tmax, base, sh):
     global _TUNE_KU, _TUNE_TU, _TUNE_AMP_A, _TUNE_TICKS, _TUNE_WHY
     global _TUNE_AMP_USED, _TUNE_SPD_USED
     global _TUNE_NPER, _TUNE_DIAG, _TUNE_HZ
+    global _TUNE_T0, _TUNE_SECS, _TUNE_ELAPSED
 
     _TUNE_OK = 0
     _TUNE_WHY = ""
@@ -2932,8 +2971,8 @@ def _tune_loop(amp, tmax, base, sh):
     # 现在用缩放后的真实值算，Ku 才对应真正发出去的方波。
     b_eff, a_eff, v, vk = _tune_plan(base, amp)
     if a_eff < _TUNE_MIN_AMP:
-        _TUNE_WHY = "电压低 摆不起来"
-        _TUNE_DIAG = "电压 " + _ui_f1(v / 10.0) + "V  可用振幅只剩 " + str(int(a_eff))
+        _TUNE_WHY = "振幅太小 摆不起来"
+        _TUNE_DIAG = "振幅 " + _ui_f1(a_eff) + " 太小 至少 " + str(int(_TUNE_MIN_AMP))
         return False
     _TUNE_AMP_USED = a_eff
     _TUNE_SPD_USED = b_eff
@@ -2949,9 +2988,29 @@ def _tune_loop(amp, tmax, base, sh):
     motor.SetMotorCode(1)
     motor.SetMotorCode(2)
 
+    # 墙钟起点：有 ticks_ms 就按真实秒数封顶。
+    #   _tune_hz 只量了「读传感器 + 写电机」，还没算显示和判断，4 光电时仍会
+    #   高估循环速度；固件慢的时候「最长 6 秒」可能跑成十几秒。
+    #   有墙钟时 max_tick 只当安全上限，真正按秒数停。
+    _TUNE_T0 = -1
+    _TUNE_SECS = tmax
+    _TUNE_ELAPSED = -1.0
+    if _TUNE_HAS_TIME == 1:
+        try:
+            _TUNE_T0 = _tune_time.ticks_ms()
+        except:
+            _TUNE_T0 = -1
+    if _TUNE_T0 >= 0:
+        lim = int(tmax * 500.0) + 200
+        if max_tick < lim:
+            max_tick = lim
+
     # 切到进度页（把准备页的倒计时盖掉）
-    _ui_head("自动整定 PID")
-    _tune_prog(0, max_tick, 0, sh)
+    try:
+        _ui_head("自动整定 PID")
+        _tune_prog(0, max_tick, 0, sh)
+    except:
+        pass
 
     # 初始强制给一个方向：车摆在正中（误差≈0）时，滞环会让输出保持 0，
     # 车不动 -> 误差永远不变 -> 等不到振荡。先推一下打破平衡点。
@@ -2965,6 +3024,7 @@ def _tune_loop(amp, tmax, base, sh):
     peaks = []
     lost = 0
     big = 0
+    quiet_n = 0
     tick = 0
     t_next = 200
     bad = ""
@@ -2981,16 +3041,33 @@ def _tune_loop(amp, tmax, base, sh):
         # 左键 = 紧急停止。车要撞墙、线缠住轮子的时候得能立刻停，
         # 不能只有拔电池一个办法。
         if tick % 20 == 0:
-            if rcu.GetLeftButton():
-                bad = "手动停止"
-                break
+            try:
+                if rcu.GetLeftButton():
+                    bad = "手动停止"
+                    break
+            except:
+                pass
+            # 墙钟封顶：到了「最长秒数」不管跑到第几拍都停
+            if _TUNE_T0 >= 0:
+                try:
+                    if _tune_time.ticks_diff(_tune_time.ticks_ms(), _TUNE_T0) >= tmax * 1000.0:
+                        break
+                except:
+                    _TUNE_T0 = -1
 
-        err, got = _tune_err()
+        try:
+            err, got = _tune_err()
+        except:
+            bad = "读传感器出错"
+            break
 
         # 每 200 拍（约 1~1.5 秒）刷一次进度：太频繁会拖慢那一拍，
         # 让测出来的周期带上周期性偏差。
         if tick >= t_next:
-            _tune_prog(tick, max_tick, len(periods), sh)
+            try:
+                _tune_prog(tick, max_tick, len(periods), sh)
+            except:
+                pass
             t_next = tick + 200
 
         if not got:
@@ -3021,15 +3098,37 @@ def _tune_loop(amp, tmax, base, sh):
             pos_n = pos_n + 1
         elif err < -_TUNE_HYST:
             neg_n = neg_n + 1
-        # 4 光电摆到线边缘时 |误差| 会瞬间擦到 98~100，单拍就判失败太容易误杀；
-        # 连续 25 拍（约 0.15 秒）都这么大，才是真的冲出去了
-        if a > _TUNE_MAX_A:
-            big = big + 1
-            if big > _TUNE_BIG_N:
-                bad = "摆动太大 快脱线"
-                break
+
+        # 从没读到过线（|误差| 一直在滞环内）：
+        #   4 光电两路都压在底色上时 n2 = n3 = 1 -> 误差恒为 0；两路都压线时
+        #   n2 = n3 = 0 -> 误差也恒为 0。误差恒 0 时继电器保持初始方向不动，
+        #   车就恒定差速原地绕圈，永远碰不到线 —— 用户看到的就是「没报错、一直转圈」。
+        #   以前要等满「最长秒数」才报「幅值太小 车没摆起来」，跟实际原因对不上。
+        #   这里提前中止，直接说「没扫到线」并把 P2/P3 实测光值摊出来。
+        if a <= _TUNE_HYST:
+            quiet_n = quiet_n + 1
         else:
-            big = 0
+            quiet_n = 0
+        if not _tune_trace_on() and quiet_n >= _TUNE_NOSEE_N and pos_n + neg_n == 0:
+            if _tune_on_line(2) and _tune_on_line(3):
+                bad = "两路都压线"
+            else:
+                bad = "没扫到线"
+            break
+        # 「摆动太大 快脱线」只对循迹卡有意义：它的误差是 7 路重心，只有线滑到
+        # 最外侧通道才会到 ±98~100。
+        # ★ 4 光电不能套这个判据：它的误差 = (n3-n2)*100，只要线压在 P2/P3 其中一路
+        #   上、另一路在底色上，误差就恒等于 ±100 —— 这是 4 光电左右摆动的正常状态，
+        #   不是脱线。以前这里不区分阵列，4 光电一摆起来连续几十拍 |误差|=100，
+        #   直接被判「摆动太大 快脱线」中止（4 光电整定永远用不了）。
+        if _tune_trace_on():
+            if a > _TUNE_MAX_A:
+                big = big + 1
+                if big > _TUNE_BIG_N:
+                    bad = "摆动太大 快脱线"
+                    break
+            else:
+                big = 0
 
         # 带滞环的继电器：|误差| 小于滞环宽度时保持上一次输出。
         #   不加滞环的话，误差一接近 0 输出就变 0，车会「停」在平衡点上，
@@ -3088,6 +3187,12 @@ def _tune_loop(amp, tmax, base, sh):
 
     _TUNE_TICKS = tick
     _TUNE_NPER = len(periods)
+    _TUNE_ELAPSED = -1.0
+    if _TUNE_T0 >= 0:
+        try:
+            _TUNE_ELAPSED = _tune_time.ticks_diff(_tune_time.ticks_ms(), _TUNE_T0) / 1000.0
+        except:
+            _TUNE_ELAPSED = -1.0
     motor.SetMotor(1, 0)
     motor.SetMotor(2, 0)
 
@@ -3096,6 +3201,8 @@ def _tune_loop(amp, tmax, base, sh):
         if bad == "读不到线":
             # 读不到线多半是阵列没插好，把端口和 E 区状态摊出来
             _TUNE_DIAG = _tune_diag()
+        elif bad == "没扫到线" or bad == "两路都压线":
+            _TUNE_DIAG = _tune_cz_raw()
         return False
     if len(periods) < 3:
         # ★ 先判「误差是不是一直同一边」。
@@ -3178,6 +3285,8 @@ def _tune_advice(why):
     # 失败原因 -> 一句能直接照做的建议（比只报「失败」有用）
     if why == "手动停止":
         return "已停下 摆好再跑一次"
+    if why == "振幅太小 摆不起来":
+        return "加大振幅 或 提高速度"
     if why == "电压低 摆不起来":
         return "换电池 或 提高速度"
     if why == "读不到线":
@@ -3189,9 +3298,17 @@ def _tune_advice(why):
     if why == "摆动没稳定":
         return "加长最长时间 或 降低速度"
     if why == "线色可能选反":
-        return "把下拉线色改对再试"
+        return "查线色 或 对调P2P3"
     if why == "周期太短 是抖振不是振荡":
         return "降低速度 让摆幅变大"
+    if why == "没扫到线":
+        return "把车对准线 检查线色"
+    if why == "两路都压线":
+        return "线太宽 或 探头离太近"
+    if why == "读传感器出错":
+        return "检查光电接线 再试"
+    if why == "运行出错":
+        return "重试 或 检查接线"
     if why == "没有场地学习数据":
         return "先跑场地学习 再试"
     if why == "P2P3黑白差差太多":
@@ -3199,24 +3316,54 @@ def _tune_advice(why):
     return "换一段直道 再试一次"
 
 
-def _tune_prog(tick, mx, nper, sh):
-    # 运行中的进度页：每 200 拍刷一次，避免拖慢控制循环
-    # 秒数用实测频率换算，和实际经过的时间对得上
+def _tune_used_s():
+    # 本次实际用时：有墙钟用墙钟，没时钟才退回「拍数 / 实测频率」
+    if _TUNE_ELAPSED >= 0.0:
+        return _TUNE_ELAPSED
     hz = _TUNE_HZ
     if hz <= 0.0:
         hz = 200.0
-    pct = tick * 100 // mx
+    return _TUNE_TICKS / hz
+
+
+def _tune_cz_raw():
+    # 失败时把 P2/P3 当前原始光值摊出来：一眼能看出是车没对准线、
+    # 探头没读到线（值不变）、还是两路都压在线上
+    try:
+        return "P2 " + str(int(sensor.GetLightSensor(2))) + "  P3 " + str(int(sensor.GetLightSensor(3)))
+    except:
+        return "P2 --  P3 --"
+
+
+def _tune_prog(tick, mx, nper, sh):
+    # 运行中的进度页：每 200 拍刷一次，避免拖慢控制循环
+    # 有 ticks_ms 就按真实经过的秒数显示 / 算进度条（和墙钟封顶同一套），
+    # 没时钟才退回「拍数 / 实测频率」
+    hz = _TUNE_HZ
+    if hz <= 0.0:
+        hz = 200.0
+    used = -1.0
+    if _TUNE_T0 >= 0:
+        try:
+            used = _tune_time.ticks_diff(_tune_time.ticks_ms(), _TUNE_T0) / 1000.0
+        except:
+            used = -1.0
+    if used >= 0.0 and _TUNE_SECS > 0.0:
+        pct = int(used * 100.0 / _TUNE_SECS)
+        sec_s = _ui_f1(used) + " / " + _ui_f1(_TUNE_SECS)
+    else:
+        pct = tick * 100 // mx
+        sec_s = _ui_f1(tick / hz) + " / " + _ui_f1(mx / hz)
     if pct > 100:
         pct = 100
+    if pct < 0:
+        pct = 0
     rcu.SetDisplayStringXY(8, _tune_sy(44, sh), _ui_pad("整定中 已摆 " + str(nper) + " 个周期", 20), _UI_C_HI, 0x0000, 0)
     _ui_bar(_tune_sy(78, sh), pct, sh)
-    rcu.SetDisplayStringXY(8, _tune_sy(98, sh), _ui_pad("已用 " + _ui_f1(tick / hz) + " / " + _ui_f1(mx / hz) + " 秒", 20), _UI_C_DIM, 0x0000, 0)
+    rcu.SetDisplayStringXY(8, _tune_sy(98, sh), _ui_pad("已用 " + sec_s + " 秒", 20), _UI_C_DIM, 0x0000, 0)
 
 
 def _tune_show(sh, hold):
-    hz = _TUNE_HZ
-    if hz <= 0.0:
-        hz = 200.0
     if _TUNE_OK == 1:
         _ui_head("整定完成")
         rcu.SetDisplayStringXY(8, _tune_sy(40, sh), "Kp = " + _tune_fmt3(_TUNE_KP), _UI_C_OK, 0x0000, 0)
@@ -3231,7 +3378,7 @@ def _tune_show(sh, hold):
         _ui_rule(_tune_sy(154, sh))
         rcu.SetDisplayStringXY(8, _tune_sy(166, sh), "Ku " + _tune_fmt3(_TUNE_KU) + "   Tu " + str(int(_TUNE_TU)) + " 拍", _UI_C_DIM, 0x0000, 0)
         rcu.SetDisplayStringXY(8, _tune_sy(192, sh), "幅值 " + _tune_fmt3(_TUNE_AMP_A) + "   振幅 " + str(int(_TUNE_AMP_USED)), _UI_C_DIM, 0x0000, 0)
-        rcu.SetDisplayStringXY(8, _tune_sy(218, sh), "用时 " + _ui_f1(_TUNE_TICKS / hz) + " 秒", _UI_C_DIM, 0x0000, 0)
+        rcu.SetDisplayStringXY(8, _tune_sy(218, sh), "用时 " + _ui_f1(_tune_used_s()) + " 秒", _UI_C_DIM, 0x0000, 0)
         _ui_rule(_tune_sy(244, sh))
         # 参数表里 4 光电是 0.01~0.8、循迹卡是 0.01~0.02。跑出这个范围多半是
         # 幅值测偏了（车没真摆起来 / 阵列读数在跳），重跑一次比硬填靠谱。
@@ -3247,7 +3394,7 @@ def _tune_show(sh, hold):
             # 没数据这类问题，把卡里实际存的东西摊出来，比「失败」两个字有用
             rcu.SetDisplayStringXY(8, _tune_sy(68, sh), _TUNE_DIAG, _UI_C_DIM, 0x0000, 0)
         else:
-            rcu.SetDisplayStringXY(8, _tune_sy(68, sh), "已摆 " + str(_TUNE_NPER) + " 个周期   用时 " + _ui_f1(_TUNE_TICKS / hz) + " 秒", _UI_C_DIM, 0x0000, 0)
+            rcu.SetDisplayStringXY(8, _tune_sy(68, sh), "已摆 " + str(_TUNE_NPER) + " 个周期   用时 " + _ui_f1(_tune_used_s()) + " 秒", _UI_C_DIM, 0x0000, 0)
         _ui_rule(_tune_sy(96, sh))
         # 建议和原因合成一行：M6 上分两行会挤在一起
         rcu.SetDisplayStringXY(8, _tune_sy(112, sh), "建议 " + _tune_advice(_TUNE_WHY), _UI_C_HI, 0x0000, 0)
@@ -3263,7 +3410,7 @@ def autotune_pid(spd, amp, tmax, line, sh, hold):
     #   amp   = 差速振幅
     #   tmax  = 最长秒数
     #   line  = 0 白线 / 1 黑线（全平台统一这个约定，内部 _TUNE_WHITE 仍是 1 = 白线）
-    global _TUNE_WHITE, _TUNE_WHY, _TUNE_DIAG, _TUNE_OK, _TUNE_TICKS, _TUNE_NPER
+    global _TUNE_WHITE, _TUNE_WHY, _TUNE_DIAG, _TUNE_OK, _TUNE_TICKS, _TUNE_NPER, _TUNE_ELAPSED
     if line == 1:
         _TUNE_WHITE = 0         # 黑线
     else:
@@ -3308,13 +3455,14 @@ def autotune_pid(spd, amp, tmax, line, sh, hold):
     _ui_head("自动整定 PID")
     rcu.SetDisplayStringXY(8, _tune_sy(36, sh), arr + "    " + ("白线" if _TUNE_WHITE == 1 else "黑线"), _UI_C_TXT, 0x0000, 0)
     c_speed = _UI_C_TXT
+    amp_txt = str(int(a_use))
     if a_use < use_amp - 0.5:
-        # 电压补偿把基础速度顶上去了，振幅只能压小：黄字提醒，
-        # 免得用户以为程序没听他的参数。
-        # 速度这里仍显示用户填的值 —— 电压补偿的目的就是让实际车速保持在那个值，
-        # 显示补偿后的 87 反而会让人以为「我填的 60 被改了」。
+        # 振幅被电压补偿 / 46 上限压小了：黄字提醒，免得用户以为程序没听他的参数。
+        # 速度这里仍显示用户填的值 —— 电压补偿的目的就是让实际车速保持在那个值。
         c_speed = _UI_C_HI
-    rcu.SetDisplayStringXY(8, _tune_sy(60, sh), "速度 " + str(int(spd)) + "    振幅 " + str(int(a_use)), c_speed, 0x0000, 0)
+        if use_amp > 46.5 and a_use > 45.5:
+            amp_txt = amp_txt + " 上限"
+    rcu.SetDisplayStringXY(8, _tune_sy(60, sh), "速度 " + str(int(spd)) + "    振幅 " + amp_txt, c_speed, 0x0000, 0)
     if v > 0 and v < 60:
         rcu.SetDisplayStringXY(8, _tune_sy(84, sh), "最长 " + _ui_f1(tmax) + " 秒   电压 " + vs + " 偏低", _UI_C_HI, 0x0000, 0)
     else:
@@ -3329,7 +3477,24 @@ def autotune_pid(spd, amp, tmax, line, sh, hold):
         rcu.SetDisplayStringXY(8, _tune_sy(236, sh), _ui_pad(str(i) + " 秒后开始", 14), _UI_C_TITLE, 0x0000, 0)
         rcu.SetWaitForTime(1.0)
 
-    ok = _tune_loop(amp, tmax, spd, sh)
+    # 兜底：整定循环里万一有异常（传感器掉线、显示驱动报错等），
+    # 不能让程序带着电机输出直接崩掉 —— 那样车会保持最后的速度一直转圈，
+    # 屏幕上还停在进度页，看起来就是「没报错、一直转圈」。
+    try:
+        ok = _tune_loop(amp, tmax, spd, sh)
+    except:
+        try:
+            motor.SetMotor(1, 0)
+            motor.SetMotor(2, 0)
+        except:
+            pass
+        _TUNE_OK = 0
+        _TUNE_WHY = "运行出错"
+        _TUNE_DIAG = ""
+        _TUNE_TICKS = 0
+        _TUNE_NPER = 0
+        _TUNE_ELAPSED = -1.0
+        ok = False
     _tune_show(sh, hold)
     return ok
 `;
@@ -3991,6 +4156,14 @@ def servo_release(kind):
                         //   以前 _drv_cfg 抛异常直接退出，界面还没画就什么都没了
                         "        pass\n" +
                         `    _mc_btn(0, ${spd})\n` +
+                        // 进循环前先把五行数值画一遍：即使循环里任何一步出问题，
+                        // 屏幕也不会只剩「方框 + 横线」看不到数据
+                        "    try:\n" +
+                        "        _mc0 = int((motor.GetMotorCode(1) + motor.GetMotorCode(2)) / 2)\n" +
+                        ind(draws.concat(avgDraw("_mc0")), 2) +
+                        "\n" +
+                        "    except:\n" +
+                        "        pass\n" +
                         "    _run = 0\n" +
                         "    _tick = 0\n" +
                         "    while True:\n" +
@@ -4229,7 +4402,7 @@ def servo_release(kind):
                     L.push(I + "        while _p_k < 12:");
                     L.push(I + "            _p_x = rcu.GetTouchScreenX()");
                     L.push(I + "            _p_y = rcu.GetTouchScreenY()");
-                    L.push(I + "            if _p_x > 0 and _p_y > 0:");
+                    L.push(I + "            if _p_x > 2 and _p_y > 2:");
                     L.push(I + "                break");
                     L.push(I + "            _p_k = _p_k + 1");
                     L.push(I + "            rcu.SetWaitForTime(0.02)");
@@ -4260,6 +4433,12 @@ def servo_release(kind):
                     L.push(I + "                _p_sel = 0");
                     L.push(I + "        _p_live = []");
                     L.push(I + "        rcu.SetLCDClear(0x0000)");
+                    // 任务体是阻塞的（比如 PID 的巡线距离要跑几米）时，清屏后如果什么都不画，
+                    // 整个运行期间屏幕就是黑的，看起来像死机。先写一行「运行中」，
+                    // 注册了每帧刷新的显示积木会在下一拍把整屏盖掉（基本看不到这一行）。
+                    L.push(I + "        if _p_sel > 0:");
+                    L.push(I + "            rcu.SetDisplayStringXY(8, 12, _p_names[_p_sel - 1], 0x07FF, 0x0000, 0)");
+                    L.push(I + "            rcu.SetDisplayStringXY(8, 36, \"运行中...\", 0x8410, 0x0000, 0)");
                     L.push(I + "        if _p_sel == _p_n:");
                     for (let i = 1; i <= N; i++) {
                         L.push(I + "            _p_task" + i + "()");

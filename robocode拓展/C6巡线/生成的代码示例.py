@@ -7,8 +7,8 @@
 #  拖入的积木（顺序即下方 task0 里的调用顺序）：
 #      1. 初始化 巡线颜色 [黑线] 左右轮距离 [12] 厘米  -> init_line(1, 12)
 #      2. 设置PID Kp [0.3] Ki [0] Kd [1.6]            -> set_pid_override(0.3, 0, 1.6)
-#      3. 巡线遇路口停 速度 [50] 路口类型 [左路口]      -> xunxian_stop_junction(50, 1, 0, 3)
-#                      调整编码值 [0] 是否对齐 [两侧都对齐]
+#      3. 巡线遇路口停 速度 [50] 路口类型 [左路口]      -> xunxian_stop_junction(50, 1, 90, 3)
+#                      调整编码值 [90] 是否对齐 [两侧都对齐]
 #      4. 巡线距离 速度 [50] 编码值 [1500]             -> xunxian_distance(50, 1500)
 #      5. [左] 转到线                                  -> turn_left_line()
 #      6. 走距离 速度 [50] 编码值 [1000]               -> go_straight(50, 1000)
@@ -755,10 +755,10 @@ def run_straight_bmz(speed, bmp):
     speed_control(0, 0)
     rcu.SetWaitForTime(0.1)
 
-def xunxian_stop_junction(speed, jtype, adjust=0, align=0):
+def xunxian_stop_junction(speed, jtype, adjust=90, align=0):
     # 巡线，遇到 jtype 路口后停车
     #   jtype : 1 左 / 2 右 / 3 T
-    #   adjust: 停稳（并对齐）后笔直微调（正前进、负后退），0 = 不微调
+    #   adjust: 停稳（并对齐）后笔直微调（正前进、负后退），默认 90，0 = 不微调
     #   align : 0 不需要 / 1 左对齐 / 2 右对齐 / 3 两侧都对齐
     global _junc_stop
     if speed <= 0:
@@ -1049,7 +1049,7 @@ def turn_angle(angle, mode, speed=0):
 def task0():
   init_line(1, 12)
   set_pid_override(0.3, 0, 1.6)
-  xunxian_stop_junction(50, 1, 0, 3)
+  xunxian_stop_junction(50, 1, 90, 3)
   xunxian_distance(50, 1500)
   turn_left_line()
   go_straight(50, 1000)

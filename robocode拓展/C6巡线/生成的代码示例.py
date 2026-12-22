@@ -19,8 +19,8 @@
 #      9. 车身对齐 [两侧都压线（最正）]                 -> align_line(3)
 #
 #  结构说明：
-#      - 第 1 段：import（rcu / math / time / motor / trace）
-#      - 第 2 段：底层（按需注入：只放「初始化」时只有约 14KB，不会带上其余积木的代码）
+#      - 第 1 段：import（rcu / math / motor / trace；时间用 GetSysTime，不依赖 time）
+#      - 第 2 段：底层（按需注入：只放「初始化」时只有约 15KB，不会带上其余积木的代码）
 #      - 第 3 段：平台把积木序列包成的 task0()
 #
 #  ★ C6 注意：左马达 M1 必须在程序里设「反向」。init_line() 里的
@@ -29,7 +29,6 @@
 
 import rcu
 import math
-import time
 import motor
 import trace
 
@@ -50,7 +49,7 @@ import trace
 #      权重 [-3,-2,-1,0,+1,+2,+3]，误差归一化到 ±100
 #      有对比度 -> 用模拟值（寄存器 21~27）做连续加权
 #      直道 / 路口 / 全白 -> 自动退回二值（0 / 100），不放大噪声
-#      压线电平按「少数派」自动判定，黑线 / 白线通用
+#      压线电平固定：黑线 = 压线读 1，白线 = 压线读 0（由「初始化 巡线颜色」决定）
 #
 #  运动控制：电池电压补偿、匀加匀减（每周期实测标定）、大偏差降速 + 弯道前馈、
 #            脱线满舵找线、路口缓冲、停滞保护，全部内置。
@@ -86,7 +85,7 @@ PID_TRACE_ANALOG = 1        # 1 = 模拟值连续加权（默认）；0 = 只用
 PID_TRACE_CONTRAST = 300    # 12 位量程：极差小于它 -> 退回二值
 PID_TRACE_CONTRAST8 = 30    # 8 位量程：极差小于它 -> 退回二值
 PID_TRACE_ON = 50           # 黑度 >= 50 才算这一路压线
-PID_TRACE_LEVEL = -1        # -1 = 自动判压线电平；0 / 1 = 强制
+PID_TRACE_LEVEL = -1        # -1 = 按巡线颜色（黑线 1 / 白线 0）；0 / 1 = 强制
 PID_W7 = [-3, -2, -1, 0, 1, 2, 3]
 
 # ---------------- 大偏差降速 / 弯道前馈 ----------------
@@ -128,6 +127,7 @@ PID_TURN_MAX = 10000    # 「转到线」最多等多少拍
 PID_ALIGN_SP = 25       # 「车身对齐」转速
 PID_ALIGN_MAX = 1200    # 「车身对齐」最大转角（编码值）
 PID_ALIGN_FLIP = 0      # 对齐方向整体翻转（传感器装反时改 1）
+PID_ALIGN_SEARCH = 70   # 「车身对齐」大歪角找线：往一侧转这么多编码值还没找到就换方向
 PID_FIND_SP = 30
 PID_FIND_MAX = 2500
 
@@ -145,8 +145,9 @@ _junc_quiet = 0          # 路口缓冲期剩余拍数
 _junc_stop = 0           # 上一块「巡线遇路口停」停在哪种路口上
 
 def now_s():
-    # 秒级时间：优先 time.time()；万一固件里的 time 没有 time() 就退回 rcu 计时器
+    # 秒级时间：优先 time.time()；固件里没有 time 模块 / 没有 time() 就退回 rcu 计时器（ms -> s）
     try:
+        import time
         return time.time()
     except:
         return rcu.GetSysTime() / 1000.0
@@ -209,9 +210,7 @@ def init_line(lc, wheelbase=12):
     pid_reset()
 
 # ---------------- 循迹卡 7 路读取 ----------------
-_level_cache = -1        # 判定出来的压线电平（0/1）；-1 = 还没判出来
-_level_var = -1          # 判定时的巡线颜色（颜色变了要重判）
-_level_now = -1          # 本周期实际用的电平；-1 = 本周期还没判
+_level_now = -1          # 本周期压线电平（黑线 1 / 白线 0）；-1 = 本周期还没取
 _trace_raw = [0, 0, 0, 0, 0, 0, 0, 0]   # 本周期 7 路模拟值，下标 1~7
 _trace_lo = 0
 _trace_hi = 0
@@ -258,49 +257,16 @@ def trace_black(i):
         return 100.0
     return n
 
-def count_one(n):
-    # 数一遍阵列里读到 1 的路数
-    cnt = 0
-    for i in range(n):
-        if trace.GetTraceV2I2CState(PID_TRACE_PORT, i + 1) == 1:
-            cnt = cnt + 1
-    return cnt
-
 def trace_level():
-    # 「压线时通道读到几」：0/1 = 判定成功；-1 = 判不出；-2 = 整排全 0
-    # 线永远是窄的，压线通道一定是少数派 -> 少数派投票，兼容不同批次固件
-    global _level_cache, _level_var
-    if _level_var != line_color():
-        _level_cache = -1
-        _level_var = line_color()
-    if _level_cache >= 0:
-        return _level_cache
+    # 压线时通道读到几：黑线 = 1，白线 = 0（BE-1157 固定如此，不用猜）
     if PID_TRACE_LEVEL >= 0:
-        _level_cache = PID_TRACE_LEVEL
-        return _level_cache
-    cnt = count_one(7)
-    if 1 <= cnt <= 3:
-        _level_cache = 1
-    elif cnt == 5 or cnt == 6:
-        _level_cache = 0
-    elif cnt == 0:
-        return -2
-    else:
-        return -1
-    return _level_cache
+        return PID_TRACE_LEVEL
+    return line_color()
 
 def refresh_level():
-    # 每个巡线周期开头调用一次，本周期后面所有 on_line / line_on 都复用
+    # 每个巡线周期开头调用一次，本周期后面所有 on_line 都复用
     global _level_now
-    lv = trace_level()
-    if lv == -2:
-        # 整排全 0：车真不在线上（保持上周期电平 -> 全部判没压线），
-        # 或「1=看到黑」的卡压在白线路口上（上周期电平 0 -> 全部判压线）
-        pass
-    elif lv < 0:
-        _level_now = line_color()
-    else:
-        _level_now = lv
+    _level_now = trace_level()
 
 def on_line(i):
     # 第 i 路是否压线（数字量口径）
@@ -461,9 +427,9 @@ def xunxian_once(speed=None):
         speed = PID_BASE
     ensure_dir()
     quiet = junc_quiet_tick()
-    refresh_level()
     if PID_TRACE_ANALOG == 1:
         trace_refresh()
+    refresh_level()
     sum_v = 0.0
     sum_w = 0.0
     for i in range(7):
@@ -575,9 +541,9 @@ def _junc_leave(jtype, speed):
     # 解决「连着两块选同一种路口，同一个路口被消耗两次」
     hit = 0
     for i in range(PID_JUNC_HOLD * 3):
-        refresh_level()
         if PID_TRACE_ANALOG == 1:
             trace_refresh()
+        refresh_level()
         if junction_detect(jtype):
             hit = hit + 1
             if hit >= PID_JUNC_HOLD:
@@ -627,9 +593,9 @@ def _spin(spl, spr):
     speed_control(dead_zone(spl), dead_zone(spr))
 
 def _see_line():
-    refresh_level()
     if PID_TRACE_ANALOG == 1:
         trace_refresh()
+    refresh_level()
     for i in range(1, 8):
         if line_on(i):
             return True
@@ -682,10 +648,17 @@ def align_line(mode, speed=0, limit=0):
     motor.SetMotorCode(PID_MOTOR_L)
     motor.SetMotorCode(PID_MOTOR_R)
     v = math.fabs(speed)
-    while wheel_dist() < limit:
-        refresh_level()
+    turned = 0.0           # 累计转过的编码值（来回转都累加，避免原地摆动时走不完）
+    last_d = 0.0
+    searching = False      # 歪得比较多（外侧两路压不到线、中间还压着线）：转着找「两侧都压线」
+    dir_right = True
+    flip_at = 0.0          # 上次换方向时的累计值
+    search_at = 0.0        # 开始找线时的累计值（限制最多找多久）
+    leg = PID_ALIGN_SEARCH # 当前这一趟最多转多少编码值就换方向
+    while True:
         if PID_TRACE_ANALOG == 1:
             trace_refresh()
+        refresh_level()
         l = line_on(1)
         r = line_on(7)
         if mode == 1 and l:
@@ -694,13 +667,33 @@ def align_line(mode, speed=0, limit=0):
             break
         if mode == 3 and l and r:
             break
-        if mode == 3 and (not l) and (not r):
-            # 两侧都不在线上：车根本不在横线上，原地转也转不出来
-            speed_control(0, 0)
-            rcu.SetWaitForTime(0.05)
-            _stall_beep()
-            return False
-        if mode == 1:
+        if mode == 3 and (not l) and (not r) and (not searching):
+            mid = 0
+            for i in range(2, 7):
+                if line_on(i):
+                    mid = mid + 1
+            if mid >= 4:
+                # 中间还压着 4 路以上：车在横线上只是歪得超过约 22°，转着找回来
+                searching = True
+                dir_right = True
+                flip_at = turned
+                search_at = turned
+                leg = PID_ALIGN_SEARCH
+            else:
+                # 中间也没几路压线：车根本不在横线上，原地转也转不出来
+                speed_control(0, 0)
+                rcu.SetWaitForTime(0.05)
+                _stall_beep()
+                return False
+        if searching:
+            if turned - search_at > PID_ALIGN_SEARCH * 6:
+                break                      # 找太久没找到：走下面的 ok 判定 -> 报警返回 False
+            if turned - flip_at > leg:
+                dir_right = not dir_right
+                flip_at = turned
+                leg = PID_ALIGN_SEARCH * 3     # 换方向后这一趟放宽些，能扫回另一侧
+            go_left = not dir_right
+        elif mode == 1:
             go_left = True
         elif mode == 2:
             go_left = False
@@ -710,13 +703,18 @@ def align_line(mode, speed=0, limit=0):
                 go_left = not l
             else:
                 go_left = l
+        d = wheel_dist()
+        turned = turned + math.fabs(d - last_d)
+        last_d = d
+        if turned >= limit:
+            break
         if go_left:
             _spin(-v, v)
         else:
             _spin(v, -v)
-    refresh_level()
     if PID_TRACE_ANALOG == 1:
         trace_refresh()
+    refresh_level()
     if mode == 1:
         ok = line_on(1)
     elif mode == 2:
@@ -860,9 +858,9 @@ def wait_on_line(ch):
     # 原地转，直到第 ch 路压线；返回 True = 等到了，False = 保险丝烧了
     n = 0
     while True:
-        refresh_level()
         if PID_TRACE_ANALOG == 1:
             trace_refresh()
+        refresh_level()
         if line_on(ch):
             return True
         n = n + 1

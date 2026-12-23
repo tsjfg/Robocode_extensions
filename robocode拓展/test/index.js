@@ -146,17 +146,18 @@ _UI_C_TXT   = 0xFFFF   # 白
 def _ui_pad(s, n):
     # 右侧补空格到 n 个字符。这块屏不会自动擦旧字符，
     # 字符串变短时不补就会残留上一次的数字（1500 -> 0 变成「0500」）。
+    #   ★ 用 " " * k 一次补齐：while 里逐个 s + " " 每轮都新建一个字符串
     s = str(s)
-    while len(s) < n:
-        s = s + " "
+    if len(s) < n:
+        s = s + " " * (n - len(s))
     return s
 
 
 def _ui_rpad(s, n):
     # 左侧补空格到 n 个字符（数值右对齐，位数变化时不会左右跳）
     s = str(s)
-    while len(s) < n:
-        s = " " + s
+    if len(s) < n:
+        s = " " * (n - len(s)) + s
     return s
 
 
@@ -264,14 +265,28 @@ def _ui_body_deg():
 
 def _ui_head(title):
     # 标题栏：清屏 -> 标题 -> 分隔线
-    rcu.SetLCDClear(0x0000)
-    rcu.SetDisplayStringXY(8, 6, title, _UI_C_TITLE, 0x0000, 0)
-    rcu.SetLCDRectangle2(0, _UI_TITLE_H, _UI_SW - 2, 1, 1, _UI_LINE)
+    #   ★ 每一笔单独 try：屏幕接口在个别字符串 / 坐标上出错时只少画这一笔，
+    #     不能让整个界面函数直接退出 —— 退出后屏幕停在半成品画面，也点不动
+    try:
+        rcu.SetLCDClear(0x0000)
+    except:
+        pass
+    try:
+        rcu.SetDisplayStringXY(8, 6, title, _UI_C_TITLE, 0x0000, 0)
+    except:
+        pass
+    try:
+        rcu.SetLCDRectangle2(0, _UI_TITLE_H, _UI_SW - 2, 1, 1, _UI_LINE)
+    except:
+        pass
 
 
 def _ui_rule(y):
     # 内容区里的分组分隔线
-    rcu.SetLCDRectangle2(0, y, _UI_SW - 2, 1, 1, _UI_LINE)
+    try:
+        rcu.SetLCDRectangle2(0, y, _UI_SW - 2, 1, 1, _UI_LINE)
+    except:
+        pass
 
 
 def _ui_foot(tip, sh):
@@ -279,7 +294,10 @@ def _ui_foot(tip, sh):
     y = sh - 30
     _ui_rule(y)
     if tip != "":
-        rcu.SetDisplayStringXY(8, y + 8, tip, _UI_C_DIM, 0x0000, 0)
+        try:
+            rcu.SetDisplayStringXY(8, y + 8, tip, _UI_C_DIM, 0x0000, 0)
+        except:
+            pass
 
 
 def _ui_bar(y, pct, sh):
@@ -299,27 +317,45 @@ def _ui_w(s):
     # 字符串在屏上占多少像素：ASCII 8px，中文 16px（和字库一致）
     #   用来做居中 / 判断一行放不放得下，别再靠肉眼数格子
     w = 0
-    for ch in str(s):
-        if ord(ch) > 127:
-            w = w + 16
-        else:
-            w = w + 8
+    try:
+        for ch in str(s):
+            if ord(ch) > 127:
+                w = w + 16
+            else:
+                w = w + 8
+    except:
+        pass
     return w
 
 
 def _ui_btn(x, y, w, h, c):
-    # 按钮：先填一层暗底（看起来像实体键），再描一圈亮边
-    rcu.SetLCDRectangle2(x, y, w, h, 1, 0x18C3)
-    rcu.SetLCDRectangle2(x, y, w, h, 0, c)
-    rcu.SetLCDRectangle2(x + 1, y + 1, w - 2, h - 2, 0, c)
+    # 按钮：实心暗底 + 2px 亮边
+    #   ★ 以前用 SetLCDRectangle2(..., linewidth=0) 描两遍 1px 边：
+    #     深色按钮（0x2104 / 0x18C3）在屏上几乎看不见，像根本没有按钮。
+    #     现在先填一层实心暗底，再按官方示例用 linewidth=2 描亮边。
+    #   ★ 每笔 try：填色接口不支持时也要把边框画出来
+    try:
+        rcu.SetLCDFilledRectangle2(x, y, w, h, 0x2104)
+    except:
+        pass
+    try:
+        rcu.SetLCDRectangle2(x, y, w, h, 2, c)
+    except:
+        pass
 
 
 def _ui_ctext(x, y, w, s, c):
-    # 在 [x, x+w) 这一段里水平居中写一行
-    xx = x + (w - _ui_w(s)) // 2
-    if xx < x:
-        xx = x
-    rcu.SetDisplayStringXY(xx, y, s, c, 0x0000, 0)
+    # 在 [x, x+w) 这一段里水平居中写一行；返回 1 = 写上去了，0 = 写失败
+    #   ★ 不让异常往外冒：调用方可以按返回值换短字符串 / 英文兜底，
+    #     界面其余部分照常画、循环照常跑
+    try:
+        xx = x + (w - _ui_w(s)) // 2
+        if xx < x:
+            xx = x
+        rcu.SetDisplayStringXY(xx, y, s, c, 0x0000, 0)
+        return 1
+    except:
+        return 0
 
 
 def _ui_touch():
@@ -1292,12 +1328,15 @@ def _ar_play(sh):
 
 
 def _ar_fit(s, px):
-    # 右侧补空格到至少 px 像素宽（ASCII 8px / 中文 16px，按 _ui_w 算）
+    # 右侧补空格到接近 px 像素宽（ASCII 8px / 中文 16px，按 _ui_w 算）
     #   ★ 不能用 _ui_pad(s, n)：那是按「字符个数」补的，中文一个字占 16px，
     #     补到 30 个字符在 240 宽的屏上会写到 312px 越界，旧字也擦不干净。
+    #   ★ 用 " " * k 一次补齐（原来 while 逐个加空格，每轮新建一次字符串）；
+    #     向下取整，保证补完不超过 px，不会顶出屏幕右边界
     s = str(s)
-    while _ui_w(s) < px:
-        s = s + " "
+    w = _ui_w(s)
+    if w < px:
+        s = s + " " * ((px - w) // 8)
     return s
 
 
@@ -1395,22 +1434,22 @@ def _ar_list(sh):
             y = y + DY
             i = i + 1
         if pages > 1:
-            _ui_btn(12, BY, BW4, BH, 0x18C3)
+            _ui_btn(12, BY, BW4, BH, _UI_C_TITLE)
             _ui_ctext(12, BY + (BH - 16) // 2, BW4, "上页", _UI_C_TXT)
-            _ui_btn(12 + BW4 + 6, BY, BW4, BH, 0x18C3)
+            _ui_btn(12 + BW4 + 6, BY, BW4, BH, _UI_C_TITLE)
             _ui_ctext(12 + BW4 + 6, BY + (BH - 16) // 2, BW4, "下页", _UI_C_TXT)
             _ui_btn(12 + 2 * (BW4 + 6), BY, BW4, BH, _UI_C_OK)
             _ui_ctext(12 + 2 * (BW4 + 6), BY + (BH - 16) // 2, BW4, "回放", _UI_C_TXT)
-            _ui_btn(12 + 3 * (BW4 + 6), BY, BW4, BH, 0x18C3)
+            _ui_btn(12 + 3 * (BW4 + 6), BY, BW4, BH, _UI_C_TITLE)
             _ui_ctext(12 + 3 * (BW4 + 6), BY + (BH - 16) // 2, BW4, "返回", _UI_C_TXT)
         else:
             if n == 0:
-                _ui_btn(12, BY, BW2, BH, 0x2104)
+                _ui_btn(12, BY, BW2, BH, _UI_C_DIM)
                 _ui_ctext(12, BY + (BH - 16) // 2, BW2, "回放全部", _UI_C_DIM)
             else:
                 _ui_btn(12, BY, BW2, BH, _UI_C_OK)
                 _ui_ctext(12, BY + (BH - 16) // 2, BW2, "回放全部", _UI_C_TXT)
-            _ui_btn(12 + BW2 + 6, BY, BW2, BH, 0x18C3)
+            _ui_btn(12 + BW2 + 6, BY, BW2, BH, _UI_C_TITLE)
             _ui_ctext(12 + BW2 + 6, BY + (BH - 16) // 2, BW2, "返回记录", _UI_C_TXT)
         if _AR_SEL >= 0:
             _lst_foot("再点一次删除 · 点空白取消")
@@ -1565,116 +1604,164 @@ def record_actions(port, sh, panel=0):
             return _UI_C_TXT, _UI_C_HI, _UI_C_TITLE
         return _UI_C_DIM, _UI_C_DIM, _AR_DIM
 
+    def _ar_put(x, y, s, c):
+        # 写一行字；出错只丢这一行，不中断整个界面
+        try:
+            rcu.SetDisplayStringXY(x, y, s, c, 0x0000, 0)
+            return 1
+        except:
+            return 0
+
     def _ar_foot(tip):
         # 底栏那行字原地擦掉重写（写空格才算擦，这块屏不会自动清旧字）
-        rcu.SetDisplayStringXY(8, sh - 22, _ar_fit(tip, sw - 16), _UI_C_DIM, 0x0000, 0)
+        #   ★ 宽度留到 sw-24（x=8 起写，右端不超过 sw-8），不顶屏幕右边界
+        _ar_put(8, sh - 22, _ar_fit(tip, sw - 24), _UI_C_DIM)
 
     def _ar_say(s, c):
         # 状态提示临时占用底栏：按像素补空格写满整行，把旧提示盖掉
-        rcu.SetDisplayStringXY(8, sh - 22, _ar_fit(s, sw - 16), c, 0x0000, 0)
+        _ar_put(8, sh - 22, _ar_fit(s, sw - 24), c)
 
     def _ar_static():
-        # 整屏画一次：标题 / 竖条 / 标签 / 按钮 / 底栏
+        # 整屏画一次：标题 / 标签 / 按钮 / 底栏 / 数值
         # ★ 以前 while 里每帧 _ui_head() 全清屏重画（10 帧/秒闪屏，字没画完又清掉），
         #   现在只在进界面 / 从汇总页回来时画一次，之后原地刷新数值。
+        # ★ 每一行都走 _ar_put（内部 try）：屏幕接口在个别字符串上出错时
+        #   只少那一行，按钮、数值列和后面的触摸循环照常 ——
+        #   以前一处抛异常整个函数退出，屏幕停在半成品、也点不动
         _ui_head("动作记录")
-        rcu.SetDisplayStringXY(sw - 96, 6, _ar_fit("已记 " + str(len(_AR_KIND)) + " 步", 88), _UI_C_HI, 0x0000, 0)
+        _ar_put(sw - 96, 6, _ar_fit("已记 " + str(len(_AR_KIND)) + " 步", 88), _UI_C_HI)
         c = _ar_c(0)
-        rcu.SetDisplayStringXY(12, Y1, "编码", c[0], 0x0000, 0)
+        _ar_put(12, Y1, "编码", c[0])
         c = _ar_c(1)
-        rcu.SetDisplayStringXY(12, Y2, "双轮转角", c[0], 0x0000, 0)
+        _ar_put(12, Y2, "双轮转角", c[0])
         c = _ar_c(2)
-        rcu.SetDisplayStringXY(12, Y3, "左轮转角", c[0], 0x0000, 0)
+        _ar_put(12, Y3, "左轮转角", c[0])
         c = _ar_c(3)
-        rcu.SetDisplayStringXY(12, Y4, "右轮转角", c[0], 0x0000, 0)
+        _ar_put(12, Y4, "右轮转角", c[0])
         c = _ar_c(4)
-        rcu.SetDisplayStringXY(12, Y5, "舵机", c[0], 0x0000, 0)
+        _ar_put(12, Y5, "舵机", c[0])
         _ui_rule(Y_LINE)
-        # 一条都没记过时按钮画成「不可用」外观（暗底灰字）：
+        # 一条都没记过时按钮画成「不可用」外观（灰边灰字）：
         # 没有上一步可替换，按下去也只会提示「先点一行」
         if len(_AR_KIND) == 0:
-            _ui_btn(B1X, B1Y, B1W, B1H, 0x2104)
-            _ui_ctext(B1X, B1Y + (B1H - 16) // 2, B1W, "重试并替换", _UI_C_DIM)
+            _ui_btn(B1X, B1Y, B1W, B1H, _UI_C_DIM)
+            if _ui_ctext(B1X, B1Y + (B1H - 16) // 2, B1W, "重试并替换", _UI_C_DIM) == 0:
+                _ar_put(B1X + 12, B1Y + (B1H - 16) // 2, "RETRY", _UI_C_DIM)
         else:
             _ui_btn(B1X, B1Y, B1W, B1H, _UI_C_OK)
-            _ui_ctext(B1X, B1Y + (B1H - 16) // 2, B1W, "重试并替换", _UI_C_TXT)
-        _ui_btn(B2X, B2Y, B2W, B2H, 0x18C3)
-        _ui_ctext(B2X, B2Y + (B2H - 16) // 2, B2W, "完成 · 看汇总", _UI_C_TXT)
+            if _ui_ctext(B1X, B1Y + (B1H - 16) // 2, B1W, "重试并替换", _UI_C_TXT) == 0:
+                _ar_put(B1X + 12, B1Y + (B1H - 16) // 2, "RETRY", _UI_C_TXT)
+        _ui_btn(B2X, B2Y, B2W, B2H, _UI_C_TITLE)
+        if _ui_ctext(B2X, B2Y + (B2H - 16) // 2, B2W, "完成 · 看汇总", _UI_C_TXT) == 0:
+            _ar_put(B2X + 12, B2Y + (B2H - 16) // 2, "DONE", _UI_C_TXT)
         # 底栏只放得下 160px 左右（240 宽的屏），「重试」靠按钮文字自己说明
         _ar_foot("点行记录 · 左键跳过")
+        _ar_refresh()
 
     def _ar_refresh():
         # 只刷新右侧数值列（固定 9 个字符宽，位数变少也不会留旧数字）
+        #   ★ 每行单独 try：某一路读编码 / 算角度出错只空这一行，不拖垮整个界面
         c = _ar_c(0)
-        rcu.SetDisplayStringXY(XV, Y1, _ui_pad(_ui_i(_ar_enc(), 6), 9), c[1], 0x0000, 0)
+        try:
+            _ar_put(XV, Y1, _ui_pad(_ui_i(_ar_enc(), 6), 9), c[1])
+        except:
+            pass
         c = _ar_c(1)
-        rcu.SetDisplayStringXY(XV, Y2, _ui_pad(_ui_s1(_ar_body_deg()) + "°", 9), c[1], 0x0000, 0)
+        try:
+            _ar_put(XV, Y2, _ui_pad(_ui_s1(_ar_body_deg()) + "°", 9), c[1])
+        except:
+            pass
         c = _ar_c(2)
-        rcu.SetDisplayStringXY(XV, Y3, _ui_pad(_ui_s1(_ar_deg_left()) + "°", 9), c[1], 0x0000, 0)
+        try:
+            _ar_put(XV, Y3, _ui_pad(_ui_s1(_ar_deg_left()) + "°", 9), c[1])
+        except:
+            pass
         c = _ar_c(3)
-        rcu.SetDisplayStringXY(XV, Y4, _ui_pad(_ui_s1(_ar_deg_right()) + "°", 9), c[1], 0x0000, 0)
+        try:
+            _ar_put(XV, Y4, _ui_pad(_ui_s1(_ar_deg_right()) + "°", 9), c[1])
+        except:
+            pass
         c = _ar_c(4)
         _ar_s = _ar_svo()
         if _ar_s > -900.0:
-            rcu.SetDisplayStringXY(XV, Y5, _ui_pad(_ui_i(_ar_s, 4) + "°", 9), c[1], 0x0000, 0)
+            _ar_put(XV, Y5, _ui_pad(_ui_i(_ar_s, 4) + "°", 9), c[1])
         else:
-            rcu.SetDisplayStringXY(XV, Y5, _ui_pad("  --", 9), _UI_C_DIM, 0x0000, 0)
+            _ar_put(XV, Y5, _ui_pad("  --", 9), _UI_C_DIM)
 
-    _ar_static()
+    try:
+        _ar_static()
+    except:
+        pass
     while True:
-        # 左键 = 跳过这一步：不记录，直接让程序往下跑
-        #   ★ 先等抬手：从汇总页按左键返回时手指还没松，不等待会被当成跳过
-        if rcu.GetLeftButton():
-            m = 0
-            while rcu.GetLeftButton() and m < 20:
-                rcu.SetWaitForTime(0.05)
-                m = m + 1
-            return 1
-        tx, ty = _ui_touch()
-        if tx > 0:
-            # 1) 先看落在哪一行（行高 DY，上下各让 2px，防相邻行误触）
-            hit = -1
-            i = 0
-            while i < 5:
-                yy = Y1 + i * DY
-                if yy - 2 <= ty and ty <= yy + DY - 4:
-                    hit = i
-                i = i + 1
-            if hit >= 0:
-                r = _ar_take(hit, 0)
-                if r == 1:
-                    _ar_say("已记 " + str(len(_AR_KIND)) + " · " + _AR_NAME[hit], _UI_C_OK)
-                    rcu.SetWaitForTime(0.6)
-                    return 1
-                _ar_say("舵机读不到（模拟舵机不支持）", _UI_C_BAD)
-                rcu.SetWaitForTime(1.2)
-                _ar_foot("点行记录 · 左键跳过")
-            elif B1X <= tx and tx <= B1X + B1W and B1Y <= ty and ty <= B1Y + B1H:
-                # 「重试并替换」：用上一条的类型重采一次、替换最后一条。
-                n0 = len(_AR_KIND)
-                if n0 == 0:
-                    _ar_say("还没有记录 · 先点上面一行", _UI_C_BAD)
-                    rcu.SetWaitForTime(1.2)
-                    _ar_foot("点行记录 · 左键跳过")
-                else:
-                    r = _ar_take(0, 1)
+        # ★ 循环体整体兜底：任何一步抛异常都不退出，下一拍接着轮询触摸
+        try:
+            # 左键 = 跳过这一步：不记录，直接让程序往下跑
+            #   ★ 先等抬手：从汇总页按左键返回时手指还没松，不等待会被当成跳过
+            if rcu.GetLeftButton():
+                m = 0
+                while rcu.GetLeftButton() and m < 20:
+                    rcu.SetWaitForTime(0.05)
+                    m = m + 1
+                return 1
+            tx, ty = _ui_touch()
+            if tx > 0:
+                # 1) 先看落在哪一行（行高 DY，上下各让 2px，防相邻行误触）
+                hit = -1
+                i = 0
+                while i < 5:
+                    yy = Y1 + i * DY
+                    if yy - 2 <= ty and ty <= yy + DY - 4:
+                        hit = i
+                    i = i + 1
+                if hit >= 0:
+                    r = _ar_take(hit, 0)
                     if r == 1:
-                        _ar_say("已重记 " + str(n0) + " · " + _AR_NAME[_AR_KIND[n0 - 1]], _UI_C_OK)
+                        _ar_say("已记 " + str(len(_AR_KIND)) + " · " + _AR_NAME[hit], _UI_C_OK)
                         rcu.SetWaitForTime(0.6)
                         return 1
                     _ar_say("舵机读不到（模拟舵机不支持）", _UI_C_BAD)
                     rcu.SetWaitForTime(1.2)
                     _ar_foot("点行记录 · 左键跳过")
-            elif B2X <= tx and tx <= B2X + B2W and B2Y <= ty and ty <= B2Y + B2H:
-                # 「完成」：进汇总
-                _ar_list(sh)
-                _AR_PAGE = 0
-                if _AR_PANEL == 1:
-                    # 面板里：看完汇总就回面板，接着跑这一格后面的积木
-                    return 1
-                _ar_static()
-        _ar_refresh()
-        rcu.SetWaitForTime(0.05)
+                elif B1X <= tx and tx <= B1X + B1W and B1Y <= ty and ty <= B1Y + B1H:
+                    # 「重试并替换」：用上一条的类型重采一次、替换最后一条。
+                    n0 = len(_AR_KIND)
+                    if n0 == 0:
+                        _ar_say("还没有记录 · 先点上面一行", _UI_C_BAD)
+                        rcu.SetWaitForTime(1.2)
+                        _ar_foot("点行记录 · 左键跳过")
+                    else:
+                        r = _ar_take(0, 1)
+                        if r == 1:
+                            _ar_say("已重记 " + str(n0) + " · " + _AR_NAME[_AR_KIND[n0 - 1]], _UI_C_OK)
+                            rcu.SetWaitForTime(0.6)
+                            return 1
+                        _ar_say("舵机读不到（模拟舵机不支持）", _UI_C_BAD)
+                        rcu.SetWaitForTime(1.2)
+                        _ar_foot("点行记录 · 左键跳过")
+                elif B2X <= tx and tx <= B2X + B2W and B2Y <= ty and ty <= B2Y + B2H:
+                    # 「完成」：进汇总
+                    try:
+                        _ar_list(sh)
+                    except:
+                        pass
+                    _AR_PAGE = 0
+                    if _AR_PANEL == 1:
+                        # 面板里：看完汇总就回面板，接着跑这一格后面的积木
+                        return 1
+                    try:
+                        _ar_static()
+                    except:
+                        pass
+        except:
+            pass
+        try:
+            _ar_refresh()
+        except:
+            pass
+        try:
+            rcu.SetWaitForTime(0.05)
+        except:
+            pass
     return 1
 `;
 
@@ -4065,6 +4152,20 @@ def servo_release(kind):
                             "    except:\n" +
                             '        return "--"\n' +
                             "\n" +
+                            "\ndef _mc_say(s):\n" +
+                            "    # 按钮文字写失败时的英文短串兜底（居中画在按钮中间）\n" +
+                            "    try:\n" +
+                            `        rcu.SetDisplayStringXY(${BTN_X} + (${BTN_W} - len(s) * 8) // 2, ${BTN_TY}, s, _UI_C_TXT, 0x0000, 0)\n` +
+                            "    except:\n" +
+                            "        pass\n" +
+                            "\n" +
+                            "\ndef _mc_err(e):\n" +
+                            "    # 运行出错时把错误信息写在标题栏右侧（红字），拍屏就能看到原因\n" +
+                            "    try:\n" +
+                            '        rcu.SetDisplayStringXY(78, 6, ("ERR " + str(e))[:18], _UI_C_BAD, 0x0000, 0)\n' +
+                            "    except:\n" +
+                            "        pass\n" +
+                            "\n" +
                             "\ndef _mc_btn(on, spd=0):\n" +
                             "    if on == 1:\n" +
                             '        _ui_head("马达编码 · 巡线中")\n' +
@@ -4081,13 +4182,18 @@ def servo_release(kind):
                             // 没取到「设置PID」增益时底栏换成提示，但「右键退出」必须留着 ——
                             //   否则这一版界面又变成一个没有出口的死循环。
                             `            _ui_foot("默认增益 · 右键退出", ${SH})\n` +
-                            `    rcu.SetLCDRectangle2(0, ${Y_RULE}, ${SW - 2}, 1, 1, _UI_LINE)\n` +
+                            "    try:\n" +
+                            `        rcu.SetLCDRectangle2(0, ${Y_RULE}, ${SW - 2}, 1, 1, _UI_LINE)\n` +
+                            "    except:\n" +
+                            "        pass\n" +
                             "    if on == 1:\n" +
                             `        _ui_btn(${BTN_X}, ${BTN_Y}, ${BTN_W}, ${BTN_H}, _UI_C_OK)\n` +
-                            `        _ui_ctext(${BTN_X}, ${BTN_TY}, ${BTN_W}, "点屏幕任意处 停止", _UI_C_TXT)\n` +
+                            `        if _ui_ctext(${BTN_X}, ${BTN_TY}, ${BTN_W}, "点屏幕任意处 停止", _UI_C_TXT) == 0:\n` +
+                            '            _mc_say("STOP")\n' +
                             "    else:\n" +
                             `        _ui_btn(${BTN_X}, ${BTN_Y}, ${BTN_W}, ${BTN_H}, _UI_C_HI)\n` +
-                            `        _ui_ctext(${BTN_X}, ${BTN_TY}, ${BTN_W}, "开始巡线 速度 " + _mc_spd_txt(spd), _UI_C_TXT)\n`;
+                            `        if _ui_ctext(${BTN_X}, ${BTN_TY}, ${BTN_W}, "开始巡线 速度 " + _mc_spd_txt(spd), _UI_C_TXT) == 0:\n` +
+                            '            _mc_say("GO " + _mc_spd_txt(spd))\n';
                     };
 
                     if (inPanel()) {
@@ -4140,9 +4246,9 @@ def servo_release(kind):
                     // 缩进 4 层（16 空格）：必须落在 if _tick >= 3: 里面，
                     // 否则会变成每 0.02 秒重画 11 行字，界面卡、巡线拍也被拖慢
                     const frameDraw =
-                        ind(draws.concat(avgDraw("avg")), 4) +
+                        ind(draws.concat(avgDraw("avg")), 6) +
                         "\n" +
-                        ind(lostLines, 4);
+                        ind(lostLines, 6);
 
                     Py.functionNames_["显示马达编码值"] =
                         "\ndef show_motor_code():\n" +
@@ -4155,7 +4261,10 @@ def servo_release(kind):
                         // 取增益 / 读阈值任何一步失败都不能让屏幕空白：
                         //   以前 _drv_cfg 抛异常直接退出，界面还没画就什么都没了
                         "        pass\n" +
-                        `    _mc_btn(0, ${spd})\n` +
+                        "    try:\n" +
+                        `        _mc_btn(0, ${spd})\n` +
+                        "    except:\n" +
+                        "        pass\n" +
                         // 进循环前先把五行数值画一遍：即使循环里任何一步出问题，
                         // 屏幕也不会只剩「方框 + 横线」看不到数据
                         "    try:\n" +
@@ -4167,52 +4276,90 @@ def servo_release(kind):
                         "    _run = 0\n" +
                         "    _tick = 0\n" +
                         "    while True:\n" +
+                        // ★ 循环体整体包 try：屏幕 / 电机 / 传感器任何一步抛异常
+                        //   都只停车并在标题栏显示 ERR，绝不让程序退出
+                        //   （退出后屏幕停在半成品画面、按钮也点不动）
+                        "        try:\n" +
                         // ★ 右键 = 退出。正在巡线时先停车再退，不能把车留在跑着的状态。
-                        "        if rcu.GetRightButton():\n" +
-                        "            if _run == 1:\n" +
-                        "                _drv_stop()\n" +
-                        "            return\n" +
-                        "        if rcu.GetLeftButton():\n" +
-                        ind(reset, 3) +
-                        "\n" +
-                        "        _tx, _ty = _ui_touch()\n" +
-                        "        if _tx > 0:\n" +
-                        "            if _run == 0:\n" +
-                        `                if ${BTN_X} <= _tx and _tx <= ${BTN_X + BTN_W} and ${BTN_Y} <= _ty and _ty <= ${BTN_Y + BTN_H}:\n` +
-                        ind(reset, 5) +
-                        "\n" +
+                        "            if rcu.GetRightButton():\n" +
+                        "                if _run == 1:\n" +
                         "                    try:\n" +
-                        "                        _drv_reset()\n" +
+                        "                        _drv_stop()\n" +
                         "                    except:\n" +
                         "                        pass\n" +
-                        "                    _run = 1\n" +
-                        "                    _tick = 2\n" + // 下一拍立刻重画数值，不留空白
-                        "                    _mc_btn(1)\n" +
-                        "            else:\n" +
-                        "                _run = 0\n" +
-                        "                _drv_stop()\n" +
-                        "                _tick = 2\n" +
-                        `                _mc_btn(0, ${spd})\n` +
-                        "        if _run == 1:\n" +
-                        "            try:\n" +
-                        `                _drv_step(${spd})\n` +
-                        "            except:\n" +
+                        "                return\n" +
+                        "            if rcu.GetLeftButton():\n" +
+                        ind(reset, 4) +
+                        "\n" +
+                        "            _tx, _ty = _ui_touch()\n" +
+                        "            if _tx > 0:\n" +
+                        "                if _run == 0:\n" +
+                        `                    if ${BTN_X} <= _tx and _tx <= ${BTN_X + BTN_W} and ${BTN_Y} <= _ty and _ty <= ${BTN_Y + BTN_H}:\n` +
+                        ind(reset, 6) +
+                        "\n" +
+                        "                        try:\n" +
+                        "                            _drv_reset()\n" +
+                        "                        except:\n" +
+                        "                            pass\n" +
+                        "                        _run = 1\n" +
+                        "                        _tick = 2\n" + // 下一拍立刻重画数值，不留空白
+                        "                        _mc_btn(1)\n" +
+                        "                else:\n" +
+                        "                    _run = 0\n" +
+                        "                    try:\n" +
+                        "                        _drv_stop()\n" +
+                        "                    except:\n" +
+                        "                        pass\n" +
+                        "                    _tick = 2\n" +
+                        `                    _mc_btn(0, ${spd})\n` +
+                        "            if _run == 1:\n" +
+                        "                try:\n" +
+                        `                    _drv_step(${spd})\n` +
+                        "                except Exception as _e:\n" +
                         // 巡线一拍里任何异常（阵列没接 / 读阈值失败）都停车回静态页，
                         // 不能把程序打死留个黑屏
-                        "                _run = 0\n" +
-                        "                _drv_stop()\n" +
-                        "                _tick = 2\n" +
-                        `                _mc_btn(0, ${spd})\n` +
-                        "            _tick = _tick + 1\n" +
-                        "            if _tick >= 3:\n" +
-                        "                _tick = 0\n" +
-                        "                avg = int((motor.GetMotorCode(1) + motor.GetMotorCode(2)) / 2)\n" +
+                        "                    _run = 0\n" +
+                        "                    try:\n" +
+                        "                        _drv_stop()\n" +
+                        "                    except:\n" +
+                        "                        pass\n" +
+                        "                    _tick = 2\n" +
+                        `                    _mc_btn(0, ${spd})\n` +
+                        "                    _mc_err(_e)\n" +
+                        "                _tick = _tick + 1\n" +
+                        "                if _tick >= 3:\n" +
+                        "                    _tick = 0\n" +
+                        "                    try:\n" +
+                        "                        avg = int((motor.GetMotorCode(1) + motor.GetMotorCode(2)) / 2)\n" +
+                        "                    except:\n" +
+                        "                        avg = 0\n" +
+                        "                    try:\n" +
                         frameDraw +
-                        "\n            rcu.SetWaitForTime(0.02)\n" +
-                        "        else:\n" +
-                        "            avg = int((motor.GetMotorCode(1) + motor.GetMotorCode(2)) / 2)\n" +
-                        ind(draws.concat(avgDraw("avg")), 3) +
-                        "\n            rcu.SetWaitForTime(0.1)\n";
+                        "\n                    except:\n" +
+                        "                        pass\n" +
+                        "                rcu.SetWaitForTime(0.02)\n" +
+                        "            else:\n" +
+                        "                try:\n" +
+                        "                    avg = int((motor.GetMotorCode(1) + motor.GetMotorCode(2)) / 2)\n" +
+                        "                except:\n" +
+                        "                    avg = 0\n" +
+                        "                try:\n" +
+                        ind(draws.concat(avgDraw("avg")), 5) +
+                        "\n" +
+                        "                except:\n" +
+                        "                    pass\n" +
+                        "                rcu.SetWaitForTime(0.1)\n" +
+                        "        except Exception as _e:\n" +
+                        "            _run = 0\n" +
+                        "            try:\n" +
+                        "                _drv_stop()\n" +
+                        "            except:\n" +
+                        "                pass\n" +
+                        "            _mc_err(_e)\n" +
+                        "            try:\n" +
+                        "                rcu.SetWaitForTime(0.1)\n" +
+                        "            except:\n" +
+                        "                pass\n";
 
                     return `show_motor_code()\r\n`;
                 },

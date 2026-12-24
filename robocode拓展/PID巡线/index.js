@@ -94,7 +94,7 @@ PID_MOTOR_ADDR = 5       # E005：马达类型
 `],
             [284, `PID_MODE_ADDR  = 7       # E007：巡线阵列类型
 `],
-            [0, `PID_MODE_4     = 4       #   4 = 4 光电巡线
+            [284, `PID_MODE_4     = 4       #   4 = 4 光电巡线
 `],
             [284, `PID_MODE_TRACE = 7       #   7 = 循迹卡巡线
 `],
@@ -571,18 +571,38 @@ def mode_refresh():
     _mode_cached = -1
 `],
             [284, `
+_mode_bad = -1           # 最近一次报警过的非法 E007 值（同一个值只响一次）
+`],
+            [284, `
 def mode_idx():
-    # E007：7 = 循迹卡 -> 1 ；4（或其它）= 4 光电 -> 0
+    # E007：7 = 循迹卡 -> 1 ；4 = 4 光电 -> 0
+    #   0（控制器没填过 / 出厂默认）= 按 4 光电处理，老用户不受影响
+    #   其它值（1/2/3/5/6/8…）= 填错了：双短声报警一次，按 4 光电继续跑
     #   ★ 带缓存：use_trace() 在一个巡线周期里会被调十几次
     #     （read_black 7 次、line_on 若干次、junction_detect 1 次…），
     #     每次都去读一遍 E007 完全是浪费。缓存由 mode_refresh() 作废，
     #     apply_param() / volt_update() 每周期刷新一次，行为不变。
-    global _mode_cached
+    global _mode_cached, _mode_bad
     if _mode_cached < 0:
         m = PID_FORCE_MODE
         if m == 0:
             m = rcu.GetData(PID_MODE_ADDR)
-        _mode_cached = 1 if m == PID_MODE_TRACE else 0
+        if m == PID_MODE_TRACE:
+            _mode_cached = 1
+        elif m == PID_MODE_4 or m == 0:
+            _mode_cached = 0
+        else:
+            _mode_cached = 0
+            if _mode_bad != m:
+                _mode_bad = m
+                # 配置错误提示：双短声（不用 _stall_beep，那个函数不是所有积木组合都会注入）
+                rcu.SetInBeep(1)
+                rcu.SetWaitForTime(0.05)
+                rcu.SetInBeep(0)
+                rcu.SetWaitForTime(0.05)
+                rcu.SetInBeep(1)
+                rcu.SetWaitForTime(0.05)
+                rcu.SetInBeep(0)
     return _mode_cached
 `],
             [0, `
@@ -1206,12 +1226,14 @@ def junc_quiet_tick():
 `],
             [232, `
 # ---------------- 匀加速 / 匀减速 ----------------
-def ramp(cur, want_sp, remain, v_enc_now):
+def ramp(cur, want_sp, remain, v_enc_now, learn=1):
     # 按「剩余距离」算本周期目标速度（官方线性减速律 + 匀加速）
     #   cur      : 当前命令速度（速度单位，可带符号）
     #   want_sp  : 目标速度（与 cur 同向）
     #   remain   : 剩余编码值（正数）
     #   v_enc_now: 刚过去这一周期实测走过的编码值（编码值/周期）
+    #   learn    : 1 = 巡航段自动标定编码值标定尺（默认）；0 = 不标定
+    #              （调用方自己在每个控制周期统一标一次，避免同一周期重复学习）
     # 返回本周期应该命令的速度（速度单位）
     creep = PID_STOP_V * PID_ENC_RATE           # 蠕行速度换算成 编码值/周期
     if remain <= 10.0 * (v_enc_now - creep) and v_enc_now > creep:
@@ -1233,7 +1255,7 @@ def ramp(cur, want_sp, remain, v_enc_now):
     # 命令已经稳定（巡航）时用实测标定「速度1=多少编码值/周期」。
     # 故意不在加速段测：电机有惯性，命令刚加上去时实际速度没跟上，
     # 测出来会偏小（偏小 = 减速偏晚 = 停点偏晚），等巡航时再测最准。
-    if math.fabs(cur - want_sp) < 0.5:
+    if learn == 1 and math.fabs(cur - want_sp) < 0.5:
         rate_learn(v_enc_now, cur)
     if cur < want_sp:
         return min(want_sp, cur + PID_ACC)
@@ -2880,6 +2902,10 @@ def turn_bmz(spl, spr, bmp):
     prev1 = 0.0
     prev2 = 0.0
     prev_gone = 0.0
+    best1 = 0.0                     # 左轮历史最大编码值（单轮停滞判断用）
+    best2 = 0.0                     # 右轮历史最大编码值
+    t1 = time.time()
+    t2 = time.time()
     t0 = time.time()
     while True:
         c1 = math.fabs(motor.GetMotorCode(1))
@@ -2887,25 +2913,42 @@ def turn_bmz(spl, spr, bmp):
         gone = c1 if c1 > c2 else c2
         if gone > target:
             break
+        now = time.time()
         # ★ 停滞判断放在取 step 之前，且用「历史最大值」比，避免两轮交替抖动时误判
         if gone > prev_gone:
             prev_gone = gone
-            t0 = time.time()            # 有进展 -> 重新计时
-        elif PID_GO_TIMEOUT > 0 and time.time() - t0 > PID_GO_TIMEOUT:
+            t0 = now                    # 有进展 -> 重新计时
+        elif PID_GO_TIMEOUT > 0 and now - t0 > PID_GO_TIMEOUT:
             _stall_beep()               # 双短声报警，下面照常停车
             break
+        # ★ 两轮分别查停滞：避免「一轮正常、另一轮堵转 / 编码器线没插」被 max() 掩盖。
+        #   只查命令速度非 0 的轮（左单轮 / 右单轮模式里另一轮本来就不转）。
+        if PID_GO_TIMEOUT > 0:
+            if math.fabs(spl) > 0:
+                if c1 > best1:
+                    best1 = c1
+                    t1 = now
+                elif now - t1 > PID_GO_TIMEOUT:
+                    _stall_beep()
+                    break
+            if math.fabs(spr) > 0:
+                if c2 > best2:
+                    best2 = c2
+                    t2 = now
+                elif now - t2 > PID_GO_TIMEOUT:
+                    _stall_beep()
+                    break
         step = gone - (prev1 if prev1 > prev2 else prev2)   # 本周期走过的编码值
         prev1 = c1
         prev2 = c2
         remain = target - gone
         # 左右轮各自按剩余量减速（ramp 保持原方向；某一轮速度为 0 时会被钳在 0）
-        sl = ramp(spl, spl, remain, step)
-        sr = ramp(spr, spr, remain, step)
+        # learn 传 0：ramp 内部不再标定，下面统一每周期只 rate_learn 一次
+        sl = ramp(spl, spl, remain, step, 0)
+        sr = ramp(spr, spr, remain, step, 0)
         # ★ 两轮等速反向（原地转）时强制等幅：
-        #   ramp() 里藏着一次 rate_learn，会改全局 PID_ENC_RATE —— 第二次调用用的
-        #   已经是新值，于是左右两轮会差出「一个周期」的量（实测目标 166 时差 20 个
-        #   编码值）。差一个周期 = 车身多转 5%、还整体平移一厘米，原地转就不「原地」了。
-        #   这里取两边绝对值大的当公共幅值，保证严格对称。
+        #   保证左右轮同一周期用的幅值完全一致（实测目标 166 时曾差 20 个编码值），
+        #   差一个周期 = 车身多转 5%、还整体平移一厘米，原地转就不「原地」了。
         #   只在 spl == -spr 时生效，所以「左 50 右 -30」这类正常转弯不受影响。
         if spl == -spr:
             m = math.fabs(sl)
@@ -2915,6 +2958,7 @@ def turn_bmz(spl, spr, bmp):
             sr = m if spr > 0 else -m
         if sl == spl and sr == spr:
             # 本轮没被减速律改动（还在匀速段）-> 用实测标定「速度1=多少编码值/周期」
+            # ★ 每个控制周期只在这里学一次（ramp 里已传 learn=0，不再重复学习）
             rate_learn(step, max(math.fabs(spl), math.fabs(spr)))
         speed_control(dead_zone(sl), dead_zone(sr))
     motor.SetMotorStop(1)

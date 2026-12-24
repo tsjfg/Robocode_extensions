@@ -5,10 +5,10 @@
 #  仅作阅读 / 对照 / 离线仿真用，不需要手动下载到控制器。
 #
 #  拖入的积木（顺序即下方 task0 里的调用顺序）：
-#      1. 初始化 巡线颜色 [黑线] 左右轮距离 [12] 厘米  -> init_line(1, 12)
+#      1. 初始化 巡线颜色 [黑线] 冲出距离 [90] 编码值 左右轮距离 [12] 厘米 -> init_line(1, 90, 12)
 #      2. 设置PID Kp [0.3] Ki [0] Kd [1.6]            -> set_pid_override(0.3, 0, 1.6)
-#      3. 巡线遇路口停 速度 [50] 路口类型 [左路口]      -> xunxian_stop_junction(50, 1, 90, 3)
-#                      调整编码值 [90] 是否对齐 [两侧都对齐]
+#      3. 巡线遇路口停 速度 [50] 路口类型 [左路口]      -> xunxian_stop_junction(50, 1, 0, 3)
+#                      调整编码值 [0] 是否对齐 [两侧都对齐]
 #      4. 巡线距离 速度 [50] 编码值 [1500]             -> xunxian_distance(50, 1500)
 #      5. [左] 转到线                                  -> turn_left_line()
 #      6. 走距离 速度 [50] 编码值 [1000]               -> go_straight(50, 1000)
@@ -116,6 +116,7 @@ PID_JUNC_LEAVE_HOLD = 3  # 连续几拍确认「已离开路口」
 PID_JUNC_BEEP = 1        # 确认路口立刻短鸣一声
 PID_JUNC_BEEP_T = 0.06   # 短鸣时长（秒）
 PID_JUNC_QUIET = 0       # 过路口后几拍不累积分、不算 D（0 = 关闭）
+PID_OUT_BMP = 90         # 「左/右路口冲出」冲出距离（编码值，约 5.5cm）；「初始化」积木会覆盖它
 
 # ---------------- 电池电压补偿（C6 = 3.7V 锂电） ----------------
 #  rcu.GetInVotage() 返回 0~100（单位 0.1V）：3.7V -> 37
@@ -201,12 +202,20 @@ def ensure_dir():
     if _dir_ok[0] == 0:
         motor_init_dir()
 
-def init_line(lc, wheelbase=12):
-    # 「初始化 巡线颜色 [黑线/白线] 左右轮距离 [厘米]」积木生成的就是这一行
+def init_line(lc, out_bmp=90, wheelbase=12):
+    # 「初始化 巡线颜色 [黑线/白线] 冲出距离 [编码值] 左右轮距离 [厘米]」积木生成的就是这一行
+    #   out_bmp  : 「左/右路口冲出+左转/右转」向前冲出的距离（编码值），默认 90（约 5.5cm）
+    #              允许 0 ~ 3000，超范围自动钳位
     #   wheelbase: 左右轮距离（轮距），单位 厘米（左右轮着地点中心距），直接存进 PID_WHEEL_B
     #              例：12 或 12.5；允许 4 ~ 50 厘米，超范围自动钳位
-    global PID_WHEEL_B
+    global PID_WHEEL_B, PID_OUT_BMP
     set_line_color(lc)
+    ob = float(out_bmp)
+    if ob < 0.0:
+        ob = 0.0
+    elif ob > 3000.0:
+        ob = 3000.0
+    PID_OUT_BMP = ob
     wb = float(wheelbase)
     if wb < 4.0:
         wb = 4.0
@@ -781,17 +790,23 @@ def run_straight_bmz(speed, bmp):
     speed_control(0, 0)
     rcu.SetWaitForTime(0.1)
 
-def xunxian_stop_junction(speed, jtype, adjust=90, align=0):
+def xunxian_stop_junction(speed, jtype, adjust=0, align=0):
     # 巡线，遇到 jtype 路口后停车
-    #   jtype : 1 左 / 2 右 / 3 T
-    #   adjust: 停稳（并对齐）后笔直微调（正前进、负后退），默认 90，0 = 不微调
+    #   jtype : 1 左路口 / 2 右路口 / 3 T字路口
+    #           4 左路口冲出+左转 / 5 右路口冲出+右转
+    #   adjust: 停稳（并对齐）后笔直微调（正前进、负后退），默认 0 = 不微调
     #   align : 0 不需要 / 1 左对齐 / 2 右对齐 / 3 两侧都对齐
+    #   4 / 5：停稳（并对齐、微调）后，先直行冲出 PID_OUT_BMP 个编码值（「初始化」积木里设），
+    #          再原地左转 / 右转，直到中间一路压上支线（等同「转到线」）
     global _junc_stop
     if speed <= 0:
         return
     jtype = int(jtype)
-    if jtype < 1 or jtype > 3:
+    if jtype < 1 or jtype > 5:
         return
+    base = jtype
+    if base > 3:
+        base = base - 3          # 4 -> 左路口(1)，5 -> 右路口(2)
     align = int(align)
     if align < 0 or align > 3:
         align = 0
@@ -800,7 +815,7 @@ def xunxian_stop_junction(speed, jtype, adjust=90, align=0):
     pid_reset()
     # 连着两块选同一种路口：上一块就停在这个路口上，先巡线开出去
     if PID_JUNC_LEAVE == 1 and _junc_stop == jtype:
-        if _junc_leave(jtype, speed):
+        if _junc_leave(base, speed):
             pid_reset()
     _junc_stop = 0
     # 累计命中 PID_JUNC_HOLD 拍才算真路口；漏一拍只减 1 不清零（抗模拟值抖动）
@@ -809,7 +824,7 @@ def xunxian_stop_junction(speed, jtype, adjust=90, align=0):
     t0 = now_s()
     while True:
         xunxian_once(speed)
-        if junction_detect(jtype):
+        if junction_detect(base):
             hold = hold + 1
             if hold >= PID_JUNC_HOLD:
                 junc_quiet_set()
@@ -848,6 +863,17 @@ def xunxian_stop_junction(speed, jtype, adjust=90, align=0):
         run_straight_bmz(speed, adjust)
         speed_control(0, 0)
         rcu.SetWaitForTime(0.1)
+    if jtype >= 4:
+        # 冲出：笔直开过路口（距离 = 「初始化」积木里的冲出距离，编码值）
+        if PID_OUT_BMP > 0:
+            run_straight_bmz(speed, PID_OUT_BMP)
+            speed_control(0, 0)
+            rcu.SetWaitForTime(0.1)
+        # 左转 / 右转：原地转到支线（中间一路压线就停）
+        if jtype == 4:
+            turn_left_line()
+        else:
+            turn_right_line()
     _junc_stop = jtype
 
 def xunxian_distance(speed, bmp):
@@ -1073,9 +1099,9 @@ def turn_angle(angle, mode, speed=0):
 
 
 def task0():
-  init_line(1, 12)
+  init_line(1, 90, 12)
   set_pid_override(0.3, 0, 1.6)
-  xunxian_stop_junction(50, 1, 90, 3)
+  xunxian_stop_junction(50, 1, 0, 3)
   xunxian_distance(50, 1500)
   turn_left_line()
   go_straight(50, 1000)

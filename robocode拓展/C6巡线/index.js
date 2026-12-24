@@ -113,6 +113,11 @@ PID_SLOW_MIN = 0.4       # 误差满量程时基础速度保留的比例
 PID_SLOW_FLOOR = 15      # 降速后的最低基础速度（0 = 不设下限）
 PID_SLOW_LEAD = 1.0      # 弯道前馈：误差还在变大时按变化率提前降速
 
+# ---------------- 过虚线 / 短暂丢线 ----------------
+PID_GAP_TIME = 0.30      # 连续丢线不超过这么久 = 过虚线 / 断线缺口：保持直行、不找线（0 = 关闭）
+PID_GAP_KEEP = 0.5       # 过虚线期间保留上次转向的比例（每拍乘一次，0 = 立刻回正）
+PID_GAP_HOLD = 15        # 没有时钟时的兜底：丢线超过这么多拍才开始找线
+
 # ---------------- 匀加匀减 / 停滞保护 ----------------
 PID_GO_TIMEOUT = 3.0     # 编码值连续这么久没增长 = 卡住（0 = 关闭）
 PID_ACC = 1.5            # 每周期加速度（速度单位）
@@ -166,12 +171,15 @@ _junc_quiet = 0          # 路口缓冲期剩余拍数
 _junc_stop = 0           # 上一块「巡线遇路口停」停在哪种路口上
 
 def now_s():
-    # 秒级时间：优先 time.time()；固件里没有 time 模块 / 没有 time() 就退回 rcu 计时器（ms -> s）
+    # 秒级时间：C6 用 rcu.GetSysTime()（毫秒 -> 秒）；读不到再退回 time.time()
     try:
-        import time
-        return time.time()
-    except:
         return rcu.GetSysTime() / 1000.0
+    except:
+        try:
+            import time
+            return time.time()
+        except:
+            return 0.0
 
 def line_color():
     return PID_LINE_COLOR
@@ -438,18 +446,22 @@ _pid_last_err = 0.0
 _pid_last_sign = 0
 _pid_was_lost = False
 _pid_first = True
+_pid_lost_t = 0.0        # 本次开始丢线的时刻（秒）；0 = 没丢线
+_pid_lost_n = 0          # 没有时钟时用来数丢线拍数
 
 def pid_reset():
-    global _pid_integral, _pid_last_err, _pid_last_sign, _pid_was_lost, _pid_first
+    global _pid_integral, _pid_last_err, _pid_last_sign, _pid_was_lost, _pid_first, _pid_lost_t, _pid_lost_n
     _pid_integral = 0.0
     _pid_last_err = 0.0
     _pid_last_sign = 0
     _pid_was_lost = False
     _pid_first = True
+    _pid_lost_t = 0.0
+    _pid_lost_n = 0
 
 def xunxian_once(speed=None):
     # 巡线一个周期：读传感器 -> 算 PID -> 写两个马达
-    global _pid_integral, _pid_last_err, _pid_last_sign, _pid_was_lost, _pid_first
+    global _pid_integral, _pid_last_err, _pid_last_sign, _pid_was_lost, _pid_first, _pid_lost_t, _pid_lost_n
     if speed is None:
         speed = PID_BASE
     ensure_dir()
@@ -464,8 +476,22 @@ def xunxian_once(speed=None):
         sum_v = sum_v + v
         sum_w = sum_w + v * PID_W7[i]
     if sum_v < PID_MIN_SUM:
-        # 整排没压线：沿最后一次的方向满舵找线
-        if _pid_last_sign > 0:
+        # 整排没压线：先按「过虚线 / 断线缺口」处理，丢太久才满舵找线
+        if PID_GAP_TIME <= 0:
+            lost_long = True
+        else:
+            t_now = now_s()
+            if t_now > 0:
+                if _pid_lost_t <= 0.0:
+                    _pid_lost_t = t_now
+                lost_long = (t_now - _pid_lost_t) >= PID_GAP_TIME
+            else:
+                _pid_lost_n = _pid_lost_n + 1
+                lost_long = _pid_lost_n >= PID_GAP_HOLD
+        if not lost_long:
+            # 刚丢线：不猛打方向，保留上次转向并逐拍回正（过虚线就稳在这条直线上）
+            error = _pid_last_err * PID_GAP_KEEP
+        elif _pid_last_sign > 0:
             error = 100.0
         elif _pid_last_sign < 0:
             error = -100.0
@@ -474,6 +500,8 @@ def xunxian_once(speed=None):
         now_lost = True
     else:
         # 压线：加权平均求连续偏差
+        _pid_lost_t = 0.0
+        _pid_lost_n = 0
         error = sum_w / sum_v * 33.0
         now_lost = False
         if error > PID_SIGN_TH:
@@ -486,8 +514,8 @@ def xunxian_once(speed=None):
             _pid_integral = max(-PID_I_LIMIT, min(PID_I_LIMIT, _pid_integral + error))
         else:
             _pid_integral = 0.0
-    if quiet or _pid_first or (_pid_was_lost and not now_lost):
-        # 第一次 / 刚重新入线 / 路口缓冲期：跳过这一次 D，防止误差突跳猛拽
+    if quiet or _pid_first or now_lost or (_pid_was_lost and not now_lost):
+        # 第一次 / 刚重新入线 / 路口缓冲期 / 丢线（过虚线）期间：跳过这一次 D，防止误差突跳猛拽
         d_term = 0.0
         skip_d = True
     else:

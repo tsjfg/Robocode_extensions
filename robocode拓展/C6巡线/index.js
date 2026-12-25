@@ -135,7 +135,7 @@ PID_JUNC_LEAVE_HOLD = 3  # 连续几拍确认「已离开路口」
 PID_JUNC_BEEP = 1        # 确认路口立刻短鸣一声
 PID_JUNC_BEEP_T = 0.06   # 短鸣时长（秒）
 PID_JUNC_QUIET = 0       # 过路口后几拍不累积分、不算 D（0 = 关闭）
-PID_OUT_BMP = 90         # 「左/右路口冲出」冲出距离（编码值，约 5.5cm）；「初始化」积木会覆盖它
+PID_OUT_BMP = 150        # 「冲出+转」类路口的冲出距离（编码值，约 9.2cm）；「初始化」积木会覆盖它
 
 # ---------------- 电池电压补偿（C6 = 3.7V 锂电） ----------------
 #  rcu.GetInVotage() 返回 0~100（单位 0.1V）：3.7V -> 37
@@ -159,7 +159,7 @@ PID_FIND_MAX = 2500
 # ---------------- 「转角度」几何参数 ----------------
 #  BE-3581 每圈 360 编码值；轮径默认 7cm（天璇套装）；左右轮距离用「初始化」积木填（单位：厘米）
 PID_WHEEL_D = 7.0       # 轮径 cm（默认按 70mm 轮胎，天璇套装）
-PID_WHEEL_B = 12.0      # 左右轮距离 cm 默认值（「初始化」积木填的厘米数会覆盖它）
+PID_WHEEL_B = 16.0      # 左右轮距离 cm 默认值（「初始化」积木填的厘米数会覆盖它）
 PID_ENC_CPR = 360       # BE-3581 每圈编码值
 PID_TURN_TRIM = 1.0     # 转角修正：转多了 0.95，转少了 1.05
 PID_TURN_SLOW = 30      # 目标编码值小于它时自动降速
@@ -223,12 +223,12 @@ def ensure_dir():
     if _dir_ok[0] == 0:
         motor_init_dir()
 
-def init_line(lc, out_bmp=90, wheelbase=12):
+def init_line(lc, out_bmp=150, wheelbase=16):
     # 「初始化 巡线颜色 [黑线/白线] 冲出距离 [编码值] 左右轮距离 [厘米]」积木生成的就是这一行
-    #   out_bmp  : 「左/右路口冲出+左转/右转」向前冲出的距离（编码值），默认 90（约 5.5cm）
+    #   out_bmp  : 「冲出+转」类路口向前冲出的距离（编码值），默认 150（约 9.2cm）
     #              允许 0 ~ 3000，超范围自动钳位
     #   wheelbase: 左右轮距离（轮距），单位 厘米（左右轮着地点中心距），直接存进 PID_WHEEL_B
-    #              例：12 或 12.5；允许 4 ~ 50 厘米，超范围自动钳位
+    #              例：16 或 12.5；允许 4 ~ 50 厘米，超范围自动钳位
     global PID_WHEEL_B, PID_OUT_BMP
     set_line_color(lc)
     ob = float(out_bmp)
@@ -275,9 +275,20 @@ def trace_refresh():
     _trace_lo = lo
     _trace_hi = hi
     if hi > 255:
-        _trace_ok = (hi - lo) >= PID_TRACE_CONTRAST
+        ok = (hi - lo) >= PID_TRACE_CONTRAST
     else:
-        _trace_ok = (hi - lo) >= PID_TRACE_CONTRAST8
+        ok = (hi - lo) >= PID_TRACE_CONTRAST8
+    if ok:
+        # 模拟值靠「当拍极差」归一化：4 路以上同时压线（路口横线 / T 字横杠）时整排几乎全黑，
+        # 模拟值之间只剩传感器个体差异，归一化会把部分压线通道算成「没压线」-> 直接退回二值
+        lv = trace_level()
+        cnt = 0
+        for i in range(1, 8):
+            if trace.GetTraceV2I2CState(PID_TRACE_PORT, i) == lv:
+                cnt = cnt + 1
+        if cnt >= 4:
+            ok = False
+    _trace_ok = ok
 
 def trace_black(i):
     # 第 i 路的「黑度」1~100：压得越深越接近 100
@@ -825,18 +836,21 @@ def xunxian_stop_junction(speed, jtype, adjust=0, align=0):
     # 巡线，遇到 jtype 路口后停车
     #   jtype : 1 左路口 / 2 右路口 / 3 T字路口
     #           4 左路口冲出+左转 / 5 右路口冲出+右转
+    #           6 T字路口冲出+左转 / 7 T字路口冲出+右转
     #   adjust: 停稳（并对齐）后笔直微调（正前进、负后退），默认 0 = 不微调
     #   align : 0 不需要 / 1 左对齐 / 2 右对齐 / 3 两侧都对齐
-    #   4 / 5：停稳（并对齐、微调）后，先直行冲出 PID_OUT_BMP 个编码值（「初始化」积木里设），
-    #          再原地左转 / 右转，直到中间一路压上支线（等同「转到线」）
+    #   4~7：停稳（并对齐、微调）后，先直行冲出 PID_OUT_BMP 个编码值（「初始化」积木里设），
+    #         再原地左转 / 右转，直到中间一路压上支线（等同「转到线」）
     global _junc_stop
     if speed <= 0:
         return
     jtype = int(jtype)
-    if jtype < 1 or jtype > 5:
+    if jtype < 1 or jtype > 7:
         return
     base = jtype
-    if base > 3:
+    if base > 5:
+        base = 3                 # 6 / 7 -> T字路口(3)
+    elif base > 3:
         base = base - 3          # 4 -> 左路口(1)，5 -> 右路口(2)
     align = int(align)
     if align < 0 or align > 3:
@@ -901,7 +915,7 @@ def xunxian_stop_junction(speed, jtype, adjust=0, align=0):
             speed_control(0, 0)
             rcu.SetWaitForTime(0.1)
         # 左转 / 右转：原地转到支线（中间一路压线就停）
-        if jtype == 4:
+        if jtype == 4 or jtype == 6:
             turn_left_line()
         else:
             turn_right_line()
@@ -1179,8 +1193,8 @@ def turn_angle(angle, mode, speed=0):
                     importAll();
                     let line_color = block.getFieldValue("line_color");
                     // 空输入兜底默认值（旧作品里的积木可能还没有新加的输入框）
-                    let wheelbase = ScratchBlocks.Python.valueToCode(block, "wheelbase", 16) || "12";
-                    let out_bmp = ScratchBlocks.Python.valueToCode(block, "out_bmp", 16) || "90";
+                    let wheelbase = ScratchBlocks.Python.valueToCode(block, "wheelbase", 16) || "16";
+                    let out_bmp = ScratchBlocks.Python.valueToCode(block, "out_bmp", 16) || "150";
                     useCore("init");
                     return `init_line(${line_color}, ${out_bmp}, ${wheelbase})\r\n`;
                 },
@@ -1292,11 +1306,11 @@ def turn_angle(angle, mode, speed=0):
                         },
                         out_bmp: {
                             type: "number",
-                            defaultValue: "90",
+                            defaultValue: "150",
                         },
                         wheelbase: {
                             type: "number",
-                            defaultValue: "12",
+                            defaultValue: "16",
                         },
                     },
                 },
@@ -1479,6 +1493,14 @@ def turn_angle(angle, mode, speed=0):
             {
                 text: "右路口冲出+右转",
                 value: "5",
+            },
+            {
+                text: "T字路口冲出+左转",
+                value: "6",
+            },
+            {
+                text: "T字路口冲出+右转",
+                value: "7",
             },
         ];
     }
